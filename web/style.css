@@ -34,12 +34,11 @@ output{color:var(--ink);font-weight:600}.foot,.entry{padding:16px 20px;margin:14
 #toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:#272442;color:white;border-radius:10px;padding:12px 20px;z-index:5}
 @media(max-width:940px){.layout{grid-template-columns:1fr}aside{max-height:none}nav{margin-left:0}header .wrap{padding:8px 0}.cell{padding:10px}.pager{padding:10px;gap:4px}.pager button{padding:6px}.tools h1{width:100%}.row{gap:6px}#scroll{font-size:13px}.pair{grid-template-columns:40% 60%}}
 #scroll{overflow-anchor:none}
-#smart{display:flex;align-items:center;gap:7px}
-#smart b{font-weight:500}
-#smart span{width:30px;height:17px;border-radius:12px;background:#a3a9ba;padding:3px}
-#smart span:before{content:"";display:block;width:11px;height:11px;border-radius:50%;background:#fff}
-#smart[aria-checked=true] span{background:var(--ink)}
-#smart[aria-checked=true] span:before{margin-left:auto}
+#groupActions{display:grid;grid-template-columns:1fr 1fr;gap:8px;border-top:1px solid var(--edge);padding-top:14px}
+#groupActions button{font-size:13px;padding:8px 4px;white-space:nowrap}
+#groupActions button:not(:disabled):not(.danger){color:var(--ink);border-color:#d5cdf8;background:#f6f4ff}
+#groupActions button:not(:disabled):hover{border-color:var(--ink)}
+@media(min-width:941px) and (max-height:920px){aside{padding:14px 16px;gap:8px}#groupActions{padding-top:9px}#launchers{gap:8px}}
 .actions select{max-width:100%;width:auto;padding-right:4px;background:#f6f4ff}
 #launchers{display:grid;gap:12px}
 [data-slot]{display:flex;gap:9px}

@@ -398,3 +398,67 @@ class StudioTests(unittest.TestCase):
             result["fallbacks"], [dict(start=1, end=4, reason="模型遗漏字幕")]
         )
         self.assertIn("第 1–4 条", result["notice"])
+
+    def test_group_scope_validation_and_order(self):
+        self.upload(self.data + b"\n", "new")
+        names = ["C_L01_02", "C_L01"]
+        items = [
+            dict(name=n, lang="en", revision=jobs.state(n, "en")["revision"])
+            for n in names
+        ]
+
+        def submit(scope, targets):
+            return self.client.post("/api/group", json=dict(scope=scope, items=targets))
+
+        self.assertEqual(submit("current", items).status_code, 400)
+        self.assertEqual(
+            submit("all", [items[0], dict(items[1], revision=99)]).status_code, 409
+        )
+        self.assertEqual(jobs.state(names[0], "en")["operation"], "import")
+        order = []
+
+        def split(lines, check, notice):
+            order.append(jobs.active[0])
+            return [(0, len(lines))]
+
+        with patch.object(grouping.Session, "plan", side_effect=split):
+            submit("current", items[:1]).raise_for_status()
+            self.wait()
+            self.assertFalse(self.detail()["has_groups"])
+            items[0]["revision"] += 1
+            submit("all", items).raise_for_status()
+            self.wait()
+        self.assertEqual(order, [names[0], *names])
+        self.assertTrue(self.detail()["has_groups"])
+
+    def test_cancel_group_batch(self):
+        from threading import Event
+
+        self.upload(self.data + b"\n", "new")
+        names = ["C_L01", "C_L01_02"]
+        items = [
+            dict(name=n, lang="en", revision=jobs.state(n, "en")["revision"])
+            for n in names
+        ]
+        gate = Event()
+        started = Event()
+
+        def slow(lines, check, notice):
+            started.set()
+            gate.wait(3)
+            return [(0, len(lines))]
+
+        with patch.object(grouping.Session, "plan", side_effect=slow) as plan:
+            response = self.client.post(
+                "/api/group", json=dict(scope="all", items=items)
+            )
+            self.assertTrue(started.wait(2))
+            self.client.post(
+                "/api/control/" + response.json()["id"] + "/cancel"
+            ).raise_for_status()
+            gate.set()
+            self.wait()
+            plan.assert_called_once()
+        for name in names:
+            self.assertEqual(jobs.state(name, "en")["status"], "cancelled")
+            self.assertFalse(jobs.state(name, "en")["has_groups"])

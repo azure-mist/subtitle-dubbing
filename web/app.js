@@ -310,17 +310,38 @@ $('stopNow').onclick=()=>{
   $('stopDialog').close()
   return stopAction()
 }
-$('smart').onclick=()=>{
-  const t=current()
-  if(!t)return
-  if(t.operation==='group'&&lockedTask(t)){
-    return confirmStop('停止当前文件的分组，保留启动前的内容。',()=>taskControl(t,'cancel'))
-  }
-  if(hasGroups(t)&&!confirm('重新分组成功后会替换当前文件的句组和手动编辑。继续吗？'))return
-  return act('group',{flag:true})
+const groupButtons={current:$('groupCurrent'),all:$('groupAll')}
+function runningGroup(){
+  const live=tasks.filter(t=>t.operation==='group'&&lockedTask(t))
+  return live.find(t=>t.status==='running')||live[0]
 }
+async function groupFiles(scope){
+  const running=runningGroup()
+  if(running){
+    const all=running.options.scope==='all'
+    return confirmStop(all?'停止本批次正在分组和等待分组的文件？已完成的文件不受影响。':'停止当前文件分组？将保留开始前的内容。',
+      ()=>running.options.run_id?setControl({id:running.options.run_id},'cancel'):taskControl(running,'cancel'))
+  }
+  const list=scope==='all'?[...pages]:[current()]
+  const existing=list.filter(hasGroups).length
+  const msg=scope==='all'?'将按工作台顺序对 '+list.length+' 个文件分别分组，使用每个文件当前的配音语言。':'将对当前文件分组。'
+  if((existing||scope==='all')&&!confirm(msg+(existing?'其中 '+existing+' 个文件已有句组，分组成功后将替换这些句组和手动编辑。':'')+'继续吗？'))return
+  submitting=true
+  paintControls()
+  try{
+    const items=list.map(({name,lang,revision})=>({name,lang,revision}))
+    await api('group',{scope,items})
+    remember()
+    await refresh(false)
+    await loadView()
+  }finally{
+    submitting=false
+    showProgress()
+  }
+}
+for(const [scope,button] of Object.entries(groupButtons))button.onclick=()=>groupFiles(scope)
 function choose(button){
-  if(submitting||activeSet()||playback)return
+  if(submitting||activeSet()||runningGroup()||playback)return
   const list=button==='batch'?[...pages]:[current()]
   if(!list.length||list.some(t=>!t||!t.grouped||lockedTask(t)))return toast('请先完成或停止当前任务')
   const missing=list.filter(t=>!hasGroups(t))
@@ -355,15 +376,21 @@ $('pick').onclick=async e=>{
 for(const id of Object.keys(titles))$(id).onclick=()=>choose(id)
 function paintControls(){
   const run=activeSet(), operation=run||playback
-  const t=current(), grouping=t?.operation==='group'&&lockedTask(t)
-  $('smart').disabled=!t||(!t.grouped&&!grouping)||submitting||(!grouping&&(lockedTask(t)||!!operation))||t?.phase==='正在停止'
-  $('smart').setAttribute('aria-checked',String(!!grouping))
-  $('smart').querySelector('b').textContent=grouping?(t.phase==='正在停止'?'正在停止':'停止分组'):(t&&hasGroups(t)?'重新分组':'开始分组')
+  const t=current(), grouping=runningGroup()
+  for(const [scope,button] of Object.entries(groupButtons)){
+    const selected=grouping&&(grouping.options.scope||'current')===scope
+    const targets=scope==='all'?pages:[t]
+    button.classList.toggle('danger',!!selected)
+    button.disabled=submitting||!!operation||(grouping?!selected||grouping.phase==='正在停止':
+      !targets.length||targets.some(x=>!x?.grouped||lockedTask(x)))
+    button.textContent=selected?(grouping.phase==='正在停止'?'正在停止':scope==='all'?'停止全部分组':'停止当前分组'):
+      scope==='all'?'全部文件分组':'当前文件分组'
+  }
   for(const button of Object.keys(titles)){
     const element=$(button),slot=element.parentNode
     const selected=operation?.button===button
     element.hidden=selected
-    element.disabled=!!operation||submitting||(button==='batch'?!pages.length||pages.some(x=>lockedTask(x)||!x.grouped):!t||!t.grouped||lockedTask(t))
+    element.disabled=!!operation||!!grouping||submitting||(button==='batch'?!pages.length||pages.some(x=>lockedTask(x)||!x.grouped):!t||!t.grouped||lockedTask(t))
     let toggle=slot.querySelector('[data-toggle]')
     if(!selected){
       if(toggle){toggle.remove();slot.querySelector('.danger').remove()}
@@ -423,9 +450,11 @@ function showProgress(){
   for(const id of ['mode','early','gap','threshold','limit','voice']) $(id).disabled=locked
   paintControls()
   const run=activeSet()
-  const active=run?.members.find(x=>x.status==='running')||run?.members[0]||t
+  const grouping=runningGroup()
+  const active=run?.members.find(x=>x.status==='running')||run?.members[0]||grouping||t
+  const groupLabel=grouping?.options.scope==='all'?'分组 '+(grouping.options.order+1)+' / '+grouping.options.size+' · ':''
   $('status').title=(active?.fallbacks||[]).map(f=>'第 '+f.start+'–'+f.end+' 条 · '+f.reason).join('\n')
-  $('status').textContent=active?(run?active.name+' · ':'')+summary(active):'等待上传'
+  $('status').textContent=active?groupLabel+((run||grouping)?active.name+' · ':'')+summary(active):'等待上传'
   $('controls').innerHTML=t&&!run&&!(t.operation==='group'&&busy(t))?controls(t):''
   $('progress').max=active?.total||1
   $('progress').value=active?.done||0

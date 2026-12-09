@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>声轨 · 字幕配音</title>
-<link rel="stylesheet" href="style.css?v=1.0.1"><script defer src="app.js?v=1.0.1"></script>
+<link rel="stylesheet" href="style.css?v=1.0.1-2"><script defer src="app.js?v=1.0.1-2"></script>
 </head>
 <body>
 <header><div class="wrap row">
@@ -14,8 +14,6 @@
 <section id="studio">
 <div class="row tools"><h1>字幕配音</h1><span class="grow"></span>
 <input id="course" placeholder="课程代号（选填）" maxlength="40" aria-label="课程代号">
-<select id="lang" aria-label="配音语言"><option value="zh">中文配音</option><option value="en">英文配音</option></select>
-<button id="smart" role="switch" aria-checked="false" disabled><span></span><b>开始分组</b></button>
 <button id="add" class="primary">＋ 上传字幕</button><input type="file" id="files" multiple accept=".srt,.vtt" hidden></div>
 <div class="layout">
 <article id="pane" class="card">
@@ -26,6 +24,7 @@
 </article>
 <aside class="card">
 <h2>配音设置</h2>
+<div class="row language"><label for="lang">配音语言</label><select id="lang" aria-label="配音语言"><option value="zh">中文配音</option><option value="en">英文配音</option></select></div>
 <label for="voice">参考音色</label><div class="row"><select id="voice"></select><button id="hear">试听</button></div>
 <label for="mode">时间轴对齐</label>
 <select id="mode"><option value="natural">智能对齐</option><option value="strict">严格对齐</option><option value="free">自由朗读</option></select>
@@ -38,6 +37,10 @@
 <label>警告阈值 <input type="number" id="threshold" min="201" max="999" value="500"></label></details></div>
 <label><input id="version" type="checkbox">成品另存版本</label>
 <div class="grow"></div>
+<div id="groupActions" role="group" aria-label="字幕分组">
+<button id="groupCurrent" disabled>当前文件分组</button>
+<button id="groupAll" disabled>全部文件分组</button>
+</div>
 <div id="launchers">
 <div data-slot="trial"><button id="trial">▷ 试听前 3 条</button></div>
 <div data-slot="generate"><button id="generate" class="primary">生成当前文件</button></div>

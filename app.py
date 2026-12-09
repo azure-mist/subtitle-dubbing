@@ -262,6 +262,61 @@ class WorkItem(BaseModel):
     revision: int
 
 
+class GroupRequest(BaseModel):
+    items: list[WorkItem] = Field(min_length=1)
+    scope: Literal["current", "all"]
+
+
+def enqueue_group(name, lang, d, t, **options):
+    (d / "grouping.json").unlink(missing_ok=True)
+    rows = ws.load(d / "rows.json")
+    ws.save(d / "previous.json", dict(rows=rows, groups=ws.load(d / "groups.json", [])))
+    jobs.update(
+        name,
+        lang,
+        smart=True,
+        has_groups=has_groups(t),
+        revision=t["revision"] + 1,
+        done=0,
+        total=len(rows),
+        notice="",
+        fallbacks=[],
+        pending=None,
+    )
+    jobs.enqueue(name, lang, "group", reset=True, **options)
+
+
+@app.post("/api/group")
+def group_files(request: GroupRequest):
+    with jobs.lock:
+        keys = {(x.name.casefold(), x.lang) for x in request.items}
+        if len(keys) != len(request.items) or (
+            request.scope == "current" and len(keys) != 1
+        ):
+            raise HTTPException(400, "文件选择无效")
+        checked = []
+        for item in request.items:
+            d, t = track(item.name, item.lang)
+            jobs.idle(item.name, item.lang)
+            if (
+                not t["grouped"]
+                or t["status"] == "paused"
+                or t["revision"] != item.revision
+            ):
+                raise HTTPException(409, f"{item.name} 已变化或未就绪，请刷新后再分组")
+            checked.append((item.name, item.lang, d, t))
+        run_id = uuid.uuid4().hex
+        for order, args in enumerate(checked):
+            enqueue_group(
+                *args,
+                run_id=run_id,
+                scope=request.scope,
+                order=order,
+                size=len(checked),
+            )
+        return dict(id=run_id)
+
+
 class Start(BaseModel):
     items: list[WorkItem] = Field(min_length=1)
     source: Literal["original", "groups"]
@@ -457,24 +512,7 @@ def action(name: str, lang: str, c: Command):
         if op == "group":
             if t["operation"] == "missing":
                 raise HTTPException(400, "请重新上传字幕")
-            (d / "grouping.json").unlink(missing_ok=True)
-            ws.save(
-                d / "previous.json",
-                dict(
-                    rows=ws.load(d / "rows.json"), groups=ws.load(d / "groups.json", [])
-                ),
-            )
-            jobs.update(
-                name,
-                lang,
-                smart=True,
-                has_groups=has_groups(t),
-                revision=t["revision"] + 1,
-                notice="",
-                fallbacks=[],
-                pending=None,
-            )
-            jobs.enqueue(name, lang, "group", reset=True)
+            enqueue_group(name, lang, d, t)
             return {}
         if not t["grouped"]:
             raise HTTPException(400, "请先完成分组")
