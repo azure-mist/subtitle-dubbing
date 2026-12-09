@@ -1,13 +1,13 @@
 <!doctype html>
-<html lang="zh-CN" data-version="1.0.0">
+<html lang="zh-CN" data-version="1.0.1">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>声轨 · 字幕配音</title>
-<link rel="stylesheet" href="style.css?v=1.0.0"><script defer src="app.js?v=1.0.0"></script>
+<link rel="stylesheet" href="style.css?v=1.0.1"><script defer src="app.js?v=1.0.1"></script>
 </head>
 <body>
 <header><div class="wrap row">
-<strong class="brand"><span class="mark"><i></i><i></i><i></i><i></i><i></i></span>声轨</strong><small>v1.0.0</small>
+<strong class="brand"><span class="mark"><i></i><i></i><i></i><i></i><i></i></span>声轨</strong><small>v1.0.1</small>
 <nav><button data-page="studio" class="on">配音工作台</button><button data-page="history">任务管理</button><button data-page="library">音色管理</button></nav>
 <span class="grow"></span><small id="service">检查服务…</small></div></header>
 <main class="wrap">
@@ -15,14 +15,14 @@
 <div class="row tools"><h1>字幕配音</h1><span class="grow"></span>
 <input id="course" placeholder="课程代号（选填）" maxlength="40" aria-label="课程代号">
 <select id="lang" aria-label="配音语言"><option value="zh">中文配音</option><option value="en">英文配音</option></select>
-<label><input type="checkbox" id="smart" checked>智能分组</label>
+<button id="smart" role="switch" aria-checked="false" disabled><span></span><b>开始分组</b></button>
 <button id="add" class="primary">＋ 上传字幕</button><input type="file" id="files" multiple accept=".srt,.vtt" hidden></div>
 <div class="layout">
 <article id="pane" class="card">
 <div class="pager row"><button id="prev">‹ 上一文件</button><strong id="filename">未选择文件</strong><small id="count">0 / 0</small><button id="next">下一文件 ›</button></div>
 <div class="pair headings"><b id="sourceTitle">原始字幕</b><b id="groupTitle">生成句组</b></div>
 <div id="scroll" tabindex="0"><div id="rows"></div></div>
-<div class="row summary"><span id="stats" class="grow"></span><label><input id="issues" type="checkbox">仅看异常</label><button id="regroup">重新分组</button></div>
+<div class="row summary"><span id="stats" class="grow"></span><label><input id="issues" type="checkbox">仅看异常</label></div>
 </article>
 <aside class="card">
 <h2>配音设置</h2>
@@ -38,9 +38,11 @@
 <label>警告阈值 <input type="number" id="threshold" min="201" max="999" value="500"></label></details></div>
 <label><input id="version" type="checkbox">成品另存版本</label>
 <div class="grow"></div>
-<button id="trial">▷ 试听前 3 组</button>
-<button id="generate" class="primary">生成当前文件</button>
-<button id="batch">全部开始配音</button>
+<div id="launchers">
+<div data-slot="trial"><button id="trial">▷ 试听前 3 条</button></div>
+<div data-slot="generate"><button id="generate" class="primary">生成当前文件</button></div>
+<div data-slot="batch"><button id="batch">全部开始配音</button></div>
+</div>
 </aside></div>
 <div class="card foot"><div class="row"><span id="status" class="grow">等待上传</span><span id="controls"></span></div>
 <progress id="progress" max="1" value="0"></progress><div class="row" id="downloads"></div></div>
@@ -49,5 +51,13 @@
 <section id="library" hidden><div class="row tools"><h1 class="grow">音色管理</h1><button class="primary" id="importVoice">＋ 导入参考音频</button><input id="audioFile" type="file" accept=".wav,.mp3,.flac,.ogg" hidden></div>
 <p>支持 WAV、MP3、FLAC、OGG，最多 32 MB，保留前 30 秒。请使用有权限的参考音频。</p><div id="voices"></div></section>
 <div class="player card row" hidden id="player"><span id="playing"></span><audio controls id="audio"></audio><button id="close" aria-label="关闭播放器">×</button></div>
+<dialog id="pick" aria-labelledby="pickTitle">
+<h2 id="pickTitle">选择配音内容</h2><p id="scope"></p>
+<button data-source="original"><strong>原始字幕</strong><small>按原文和原时间码逐条朗读，保留对应音色</small></button>
+<button data-source="groups"><strong>生成句组</strong><small id="groupHint"></small></button>
+<button id="dismiss">取消</button>
+</dialog>
+<dialog id="stopDialog" aria-labelledby="stopTitle"><h2 id="stopTitle">确认停止？</h2><p id="stopHint"></p>
+<div class="row"><button id="keepRunning">返回</button><button class="danger" id="stopNow">确认停止</button></div></dialog>
 <div role="status" id="toast" hidden></div>
 </main></body></html>

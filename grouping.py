@@ -92,10 +92,24 @@ def ask(lines):
     return json.loads(response.json()["message"]["content"])["ends"]
 
 
+def failure_reason(exc):
+    if isinstance(exc, httpx.TimeoutException):
+        return "Ollama 请求超时"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return f"未找到模型 {MODEL}" if code == 404 else f"Ollama 返回 HTTP {code}"
+    if isinstance(exc, httpx.HTTPError):
+        return "无法连接本机 Ollama"
+    if isinstance(exc, ValueError) and str(exc).startswith("模型"):
+        return str(exc)
+    return "模型返回格式无效"
+
+
 class Session:
     def __init__(self):
         self.used = False
         self.offline = False
+        self.reason = ""
 
     def plan(self, lines, check, notice):
         if not self.used and not self.offline:
@@ -105,7 +119,8 @@ class Session:
                 ]
                 self.owned = not any(m["name"] == MODEL for m in loaded)
                 self.used = True
-            except (httpx.HTTPError, ValueError, KeyError):
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                self.reason = failure_reason(exc)
                 self.offline = True
         if not self.offline:
             for attempt in range(2):
@@ -123,10 +138,14 @@ class Session:
                         return chunks
                     return partitions(ask(lines), len(lines))
                 except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-                    if isinstance(exc, (httpx.ConnectError, httpx.HTTPStatusError)):
+                    self.reason = failure_reason(exc)
+                    if (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code == 404
+                    ):
                         self.offline = True
                         break
-        notice("模型不可用或分组校验失败，部分字幕已使用标点规则")
+        notice(self.reason or "分组校验未通过")
         return partitions(rules(lines), len(lines))
 
     def close(self):

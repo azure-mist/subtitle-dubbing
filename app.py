@@ -29,7 +29,7 @@ import workspace as ws
 from workspace import CUSTOM, voices
 
 WEB = Path(__file__).parent / "web"
-app = FastAPI(docs_url=None, redoc_url=None, version="1.0.0")
+app = FastAPI(docs_url=None, redoc_url=None, version="1.0.1")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
 
@@ -59,7 +59,7 @@ def info():
         voices=list(voices()),
         defaults=ws.defaults(),
         model=grouping.MODEL,
-        version="1.0.0",
+        version="1.0.1",
     )
 
 
@@ -140,7 +140,7 @@ class Command(BaseModel):
     revision: int | None = None
 
 
-def begin(name, lang, smart, reset=False):
+def begin(name, lang):
     root = ws.folder(name)
     directory = ws.folder(name, lang)
     meta = ws.load(root / "run.json")
@@ -152,28 +152,35 @@ def begin(name, lang, smart, reset=False):
         lang, dict(settings=Settings(voice=ws.defaults()[lang]).model_dump())
     )
     old = ws.load(directory / "groups.json")
-    if old and not (directory / "previous.json").exists():
-        ws.save(
-            directory / "previous.json",
-            dict(rows=ws.load(directory / "rows.json"), groups=old),
+    previous = dict(rows=ws.load(directory / "rows.json"), groups=old) if old else None
+    keep, voices_by_row = grouping.reuse(previous, rows, lang, False, False)
+    groups = [
+        keep.get(i)
+        or dict(
+            grouping.make_group([r], lang, voices_by_row.get(r["number"], "")),
+            uid=uuid.uuid4().hex,
         )
-    (directory / "grouping.json").unlink(missing_ok=True)
+        for i, r in enumerate(rows)
+    ]
+    ws.save_groups(directory, groups)
     t.update(
-        smart=smart,
+        smart=False,
+        has_groups=False,
+        dirty=True,
+        fallbacks=[],
         end=max(c["end"] for c in cues),
         total=len(rows),
-        done=0,
-        grouped=False,
-        status="interrupted",
-        operation="group",
-        options=dict(reset=reset),
+        done=len(rows),
+        grouped=True,
+        status="ready",
+        operation="import",
+        options={},
         notice="",
         pending=None,
         revision=t.get("revision", 0) + 1,
     )
     ws.save(directory / "rows.json", rows)
     ws.save(root / "run.json", meta)
-    jobs.enqueue(name, lang, "group", reset=reset)
 
 
 @app.post("/api/import")
@@ -181,7 +188,6 @@ def upload(
     file: UploadFile,
     lang: Literal["zh", "en"],
     course: str = "",
-    smart: bool = True,
     conflict: Literal["ask", "update", "new"] = "ask",
 ):
     suffix = Path(file.filename).suffix.lower()
@@ -203,7 +209,7 @@ def upload(
         meta = ws.load(root / "run.json")
         if meta and (root / meta["source"]).read_bytes() == raw:
             if lang not in meta["tracks"]:
-                begin(name, lang, smart)
+                begin(name, lang)
             return dict(name=name, existing=True)
         if meta and conflict == "ask":
             return dict(conflict=True, name=name)
@@ -216,7 +222,7 @@ def upload(
             meta = dict(tracks={})
         jobs.idle(name)
         oldsource = meta.get("source")
-        meta.update(source="source" + suffix, filename=file.filename, version="1.0.0")
+        meta.update(source="source" + suffix, filename=file.filename, version="1.0.1")
         ws.save(root / meta["source"], raw)
         ws.save(root / "run.json", meta)
         if oldsource in ("source.srt", "source.vtt") and oldsource != meta["source"]:
@@ -224,7 +230,7 @@ def upload(
         for other, info in list(meta["tracks"].items()):
             if other != lang:
                 if any(c[other] for c in cues):
-                    begin(name, other, info["smart"])
+                    begin(name, other)
                 else:
                     jobs.update(
                         name,
@@ -234,16 +240,99 @@ def upload(
                         error="新文件不含该语言",
                         operation="missing",
                     )
-        begin(name, lang, smart)
+        begin(name, lang)
         return dict(name=name)
 
 
 @app.post("/api/language/{name}/{lang}")
-def language(name: str, lang: Literal["zh", "en"], smart: bool = True):
+def language(name: str, lang: Literal["zh", "en"]):
     with jobs.lock:
         if lang not in ws.load(ws.folder(name) / "run.json")["tracks"]:
-            begin(name, lang, smart)
+            begin(name, lang)
     return {}
+
+
+def has_groups(t):
+    return t.get("has_groups", t.get("smart", False) and t["grouped"])
+
+
+class WorkItem(BaseModel):
+    name: str
+    lang: Literal["zh", "en"]
+    revision: int
+
+
+class Start(BaseModel):
+    items: list[WorkItem] = Field(min_length=1)
+    source: Literal["original", "groups"]
+    button: Literal["trial", "generate", "batch"]
+    version: bool = False
+
+
+@app.post("/api/start")
+def start(request: Start):
+    with jobs.lock:
+        keys = [(x.name, x.lang) for x in request.items]
+        if len(set(keys)) != len(keys) or (
+            request.button != "batch" and len(keys) != 1
+        ):
+            raise HTTPException(400, "文件选择无效")
+        for x in request.items:
+            d, t = track(x.name, x.lang)
+            jobs.idle(x.name, x.lang)
+            if (
+                not t["grouped"]
+                or x.revision != t["revision"]
+                or t["status"] == "paused"
+            ):
+                raise HTTPException(409, "请先刷新或结束暂停中的任务")
+            if request.source == "groups" and not has_groups(t):
+                raise HTTPException(409, f"{x.name} 尚未分组")
+            if t["settings"]["voice"] not in voices():
+                raise HTTPException(400, f"{x.name} 缺少参考音色")
+        run_id = uuid.uuid4().hex
+        for order, k in enumerate(keys):
+            d, t = track(*k)
+            count = len(
+                ws.load(
+                    d / ("rows.json" if request.source == "original" else "groups.json")
+                )
+            )
+            trial = request.button == "trial"
+            n = min(count, 3) if trial else count
+            jobs.update(*k, revision=t["revision"] + 1, done=0, total=n, pending=None)
+            jobs.enqueue(
+                *k,
+                "preview" if trial else "render",
+                indices=list(range(n)) if trial else [],
+                button=request.button,
+                run_id=run_id,
+                order=order,
+                source=request.source,
+                version=request.version,
+            )
+        return dict(id=run_id)
+
+
+@app.post("/api/control/{run_id}/{op}")
+def control_set(run_id: str, op: Literal["pause", "resume", "cancel"]):
+    with jobs.lock:
+        items = [
+            (t["options"]["order"], name, lang, t["status"])
+            for name, data in ws.tasks()
+            for lang, t in data["tracks"].items()
+            if t.get("options", {}).get("run_id") == run_id
+        ]
+        for _, name, lang, status in sorted(items):
+            if (op == "resume" and status == "paused") or (
+                op != "resume"
+                and (
+                    status in ("running", "queued")
+                    or (op == "cancel" and status == "paused")
+                )
+            ):
+                jobs.control(name, lang, op)
+        return {}
 
 
 @app.get("/api/tasks")
@@ -255,7 +344,7 @@ def listing():
                 for name, data in ws.tasks()
                 for lang, t in data["tracks"].items()
             ],
-            queue=jobs.waiting,
+            queue=jobs.waiting.copy(),
             active=jobs.active,
         )
 
@@ -272,7 +361,11 @@ def detail(name: str, lang: str):
     with jobs.lock:
         d, t = track(name, lang)
         groups = ws.load(d / "groups.json", []) if t["grouped"] else []
-        report = ws.load(d / "alignment.json", []) if not t.get("dirty", True) else []
+        report = (
+            ws.load(d / "alignment.json", [])
+            if not t.get("dirty", True) and t.get("output_source") != "original"
+            else []
+        )
         files = {k: {p.stem for p in (d / k).glob("*.wav")} for k in ws.KINDS}
         for i, g in enumerate(groups):
             g["files"] = [k for k in files if g.get("key") in files[k]]
@@ -359,8 +452,29 @@ def action(name: str, lang: str, c: Command):
         jobs.idle(name, lang)
         if c.revision is not None and t["revision"] != c.revision:
             raise HTTPException(409, "任务已更新，请刷新后重试")
+        if t["status"] == "paused":
+            raise HTTPException(409, "请先继续或停止已暂停的任务")
         if op == "group":
-            begin(name, lang, c.flag, True)
+            if t["operation"] == "missing":
+                raise HTTPException(400, "请重新上传字幕")
+            (d / "grouping.json").unlink(missing_ok=True)
+            ws.save(
+                d / "previous.json",
+                dict(
+                    rows=ws.load(d / "rows.json"), groups=ws.load(d / "groups.json", [])
+                ),
+            )
+            jobs.update(
+                name,
+                lang,
+                smart=True,
+                has_groups=has_groups(t),
+                revision=t["revision"] + 1,
+                notice="",
+                fallbacks=[],
+                pending=None,
+            )
+            jobs.enqueue(name, lang, "group", reset=True)
             return {}
         if not t["grouped"]:
             raise HTTPException(400, "请先完成分组")
@@ -381,17 +495,24 @@ def action(name: str, lang: str, c: Command):
             if any(old[k] != v for k, v in settings.items() if k != "threshold"):
                 changes.update(dirty=True)
             elif old["threshold"] != settings["threshold"] and not t.get("dirty", True):
-                report = ws.load(d / "alignment.json")
+                report_path = d / (
+                    "original-alignment.json"
+                    if t.get("output_source") == "original"
+                    else "alignment.json"
+                )
+                report = ws.load(report_path, [])
                 for r in report:
                     r["level"] = (
                         engine.severity(r["offset"], settings["threshold"])
                         if settings["mode"] == "natural"
                         else 0
                     )
-                ws.save(d / "alignment.json", report)
+                ws.save(report_path, report)
             changes.update(settings=settings)
         if op not in ("render", "preview", "regenerate", "settings"):
             edit(d, groups, c)
+            if op in ("merge", "edit", "split"):
+                changes.update(has_groups=True)
             changes.update(
                 dirty=True,
                 status="ready",
@@ -418,16 +539,28 @@ def action(name: str, lang: str, c: Command):
 
 
 @app.get("/api/file/{name}/{lang}/{kind}")
-def download(name: str, lang: str, kind: str, index: int = 0):
+def download(
+    name: str,
+    lang: str,
+    kind: str,
+    index: int = 0,
+    source: Literal["original", "groups"] = "groups",
+):
     d, t = track(name, lang)
     if kind == "output" and t.get("output"):
         p = ws.inside(ws.output(name), ws.output(name) / ws.check_name(t["output"]))
     elif kind in ("groups", "aligned"):
         if not t["grouped"] or (kind == "aligned" and t.get("dirty", True)):
             raise HTTPException(409, "请先重新生成")
-        p = d / (kind + ".srt")
+        p = d / (
+            "original-aligned.srt"
+            if kind == "aligned" and t.get("output_source") == "original"
+            else kind + ".srt"
+        )
     elif kind in ws.KINDS:
-        groups = ws.load(d / "groups.json", [])
+        groups = ws.load(
+            d / ("original.json" if source == "original" else "groups.json"), []
+        )
         if not 0 <= index < len(groups) or not groups[index].get("key"):
             raise HTTPException(404, "尚未生成")
         p = ws.audio(d, kind, groups[index]["key"])
@@ -514,7 +647,12 @@ def change_voice(name: str, lang: str = "", label: str = ""):
                     if t["settings"]["voice"] == name:
                         t["settings"]["voice"] = new
                     d = ws.folder(task, language)
-                    for file in ("groups.json", "previous.json", "grouping.json"):
+                    for file in (
+                        "groups.json",
+                        "previous.json",
+                        "grouping.json",
+                        "original.json",
+                    ):
                         obj = ws.load(d / file)
                         if obj:
                             for g in obj["groups"] if isinstance(obj, dict) else obj:

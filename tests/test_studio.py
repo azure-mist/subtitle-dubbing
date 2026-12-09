@@ -294,3 +294,107 @@ class StudioTests(unittest.TestCase):
             result = self.do("group", flag=True)
         self.assertEqual([g["ids"] for g in result["groups"]], [[1, 2], [3, 4]])
         self.assertEqual(result["groups"][0]["text"], "Hello 0. Hello 1.")
+
+    def launch(self, button, source, names=("C_L01",)):
+        items = [
+            dict(name=n, lang="en", revision=jobs.state(n, "en")["revision"])
+            for n in names
+        ]
+        return self.client.post(
+            "/api/start", json=dict(button=button, source=source, items=items)
+        )
+
+    def test_manual_grouping_only(self):
+        self.assertFalse(self.detail()["has_groups"])
+        with patch.object(grouping.Session, "plan") as plan:
+            self.client.post("/api/language/C_L01/zh?smart=true").raise_for_status()
+            self.wait()
+            plan.assert_not_called()
+        for button in ("trial", "generate", "batch"):
+            self.assertEqual(self.launch(button, "groups").status_code, 409)
+        self.launch("trial", "original").raise_for_status()
+        self.wait()
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(
+            self.client.get(
+                "/api/file/C_L01/en/previews?source=original&index=2"
+            ).status_code,
+            200,
+        )
+
+    def test_independent_sources(self):
+        self.do("merge")
+        self.do("edit", value="Edited group")
+        groups = (self.d / "groups.json").read_bytes()
+        self.launch("generate", "original").raise_for_status()
+        self.wait()
+        self.assertEqual(self.calls, [f"Hello {i}." for i in range(4)])
+        self.assertEqual(groups, (self.d / "groups.json").read_bytes())
+        self.assertTrue((self.d / "original-aligned.srt").exists())
+        self.launch("generate", "groups").raise_for_status()
+        self.wait()
+        self.assertEqual(self.calls[4], "Edited group")
+        self.assertEqual(len(list(ws.output("C_L01").glob("*.wav"))), 2)
+
+    def test_batch_controls(self):
+        from threading import Event
+
+        self.upload(self.data + b"\n", "new")
+        names = ("C_L01", "C_L01_02")
+        self.do("merge")
+        self.assertEqual(self.launch("batch", "groups", names).status_code, 409)
+        gate = Event()
+        started = Event()
+        original = engine.Synthesizer.return_value.render
+
+        def slow(*args):
+            started.set()
+            gate.wait(3)
+            original(*args)
+
+        engine.Synthesizer.return_value.render = slow
+        run = self.launch("batch", "original", names).json()["id"]
+        self.assertTrue(started.wait(2))
+
+        def control(op):
+            self.client.post(f"/api/control/{run}/{op}").raise_for_status()
+
+        control("pause")
+        gate.set()
+        self.wait()
+        self.assertEqual([jobs.state(n, "en")["status"] for n in names], ["paused"] * 2)
+        gate.clear()
+        started.clear()
+        control("resume")
+        self.assertTrue(started.wait(2))
+        control("cancel")
+        gate.set()
+        self.wait()
+        self.assertEqual(
+            [jobs.state(n, "en")["status"] for n in names], ["cancelled"] * 2
+        )
+        self.assertEqual(len(self.calls), 2)
+
+    def test_group_stop_preserves_edit(self):
+        self.do("edit", value="Keep this edit")
+
+        def cancel(lines, check, notice):
+            jobs.control("C_L01", "en", "cancel")
+            return [(0, len(lines))]
+
+        with patch.object(grouping.Session, "plan", side_effect=cancel):
+            result = self.do("group", flag=True)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["groups"][0]["text"], "Keep this edit")
+
+    def test_fallback_reason(self):
+        def fallback(lines, check, notice):
+            notice("模型遗漏字幕")
+            return [(0, len(lines))]
+
+        with patch.object(grouping.Session, "plan", side_effect=fallback):
+            result = self.do("group", flag=True)
+        self.assertEqual(
+            result["fallbacks"], [dict(start=1, end=4, reason="模型遗漏字幕")]
+        )
+        self.assertIn("第 1–4 条", result["notice"])

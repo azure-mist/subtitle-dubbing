@@ -77,14 +77,16 @@ def control(name, lang, action):
     with lock:
         track = state(*key)
         if action == "resume":
-            if track["status"] not in ("paused", "cancelled", "error", "interrupted"):
+            if track["status"] not in ("paused", "error", "interrupted"):
                 raise HTTPException(409, "无需恢复")
             enqueue(*key, track["operation"], **track["options"])
         elif action in ("pause", "cancel"):
             status = "paused" if action == "pause" else "cancelled"
-            if active == key:
+            if active == key and track["status"] in ("queued", "running"):
                 stop = status
-                update(*key, phase="正在停止")
+                update(*key, phase="正在暂停" if status == "paused" else "正在停止")
+            elif action == "cancel" and track["status"] in ("paused", "interrupted"):
+                update(*key, status="cancelled", phase="")
             elif key in waiting:
                 waiting.remove(key)
                 update(*key, status=status, phase="")
@@ -156,33 +158,73 @@ def group(name, lang, track, model):
         total=len(rows),
     )
 
+    failures = track.get("fallbacks", []) if count else []
+    reason = None
+
     def warn(message):
-        update(name, lang, notice=message)
+        nonlocal reason
+        reason = message
 
     for batch in grouping.generate(
         rows, lang, smart, model, check, warn, keep, voices, count
     ):
+        if reason:
+            failures.append(
+                dict(start=batch[0]["ids"][0], end=batch[-1]["ids"][-1], reason=reason)
+            )
+            update(
+                name,
+                lang,
+                notice=f"{len(failures)} 批改用标点规则，最近一次为第 {failures[-1]['start']}–{failures[-1]['end']} 条（{reason}）",
+                fallbacks=failures,
+            )
+            reason = None
         groups.extend(batch)
         count += sum(len(g["ids"]) for g in batch)
         if (smart and len(batch) > 1) or count % 40 == 0 or count == len(rows):
             ws.save(checkpoint, groups)
             update(name, lang, done=count)
+    check()
     for g in groups:
         g.setdefault("uid", uuid.uuid4().hex)
     ws.save_groups(directory, groups)
-    current = {g.get("key") for g in groups}
+    current = {g.get("key") for g in groups + ws.load(directory / "original.json", [])}
     for p in (directory / "previews").glob("*.wav"):
         if p.stem not in current:
             ws.inside(directory, p).unlink(missing_ok=True)
-    update(name, lang, grouped=True, done=len(groups), total=len(groups), dirty=True)
+    update(
+        name,
+        lang,
+        grouped=True,
+        has_groups=smart,
+        done=len(groups),
+        total=len(groups),
+        dirty=True,
+    )
     checkpoint.unlink(missing_ok=True)
     (directory / "previous.json").unlink(missing_ok=True)
 
 
 def synthesize(name, lang, t):
     directory = ws.folder(name, lang)
-    groups = ws.load(directory / "groups.json")
     opts = t["options"]
+    original = opts.get("source") == "original"
+    units = directory / ("original.json" if original else "groups.json")
+    groups = ws.load(units)
+    if original:
+        rows = ws.load(directory / "rows.json")
+        overrides = {
+            n: g["voice"]
+            for g in ws.load(directory / "groups.json", [])
+            for n in g["ids"]
+        }
+        cached = {g["uid"]: g for g in groups or []}
+        groups = []
+        for r in rows:
+            uid = "original-" + str(r["number"])
+            g = grouping.make_group([r], lang, overrides.get(r["number"], ""))
+            groups.append({**cached.get(uid, {}), **g, "uid": uid})
+        ws.save(units, groups)
     op = t["operation"]
     indices = opts.get("indices") or list(range(len(groups)))
     completed = opts.get("completed", 0) if op == "preview" else 0
@@ -207,9 +249,10 @@ def synthesize(name, lang, t):
         path.parent.mkdir(parents=True, exist_ok=True)
         if g.get("key") != key:
             g.update(key=key, choice="clips", manual=False)
-        if not force and engine.valid(path):
+        valid = engine.valid(path)
+        if not force and valid:
             return path
-        if not engine.valid(path):
+        if not valid:
             path.unlink(missing_ok=True)
         tmp = path.with_suffix(".pending.wav")
         tmp.unlink(missing_ok=True)
@@ -226,6 +269,10 @@ def synthesize(name, lang, t):
         if not engine.valid(tmp):
             tmp.unlink(missing_ok=True)
             raise ValueError(f"第 {i + 1} 组生成的音频无效")
+        if kind == "previews" and original:
+            old = cached.get(g["uid"], {}).get("key")
+            if old and old != key:
+                ws.audio(directory, kind, old).unlink(missing_ok=True)
         tmp.replace(path)
         return path
 
@@ -261,11 +308,12 @@ def synthesize(name, lang, t):
                         alt.unlink(missing_ok=True)
                 items.append((SimpleNamespace(number=i + 1, **g), path))
             if op != "render" or number % 16 == 0:
-                ws.save(directory / "groups.json", groups)
+                ws.save(units, groups)
             if op == "preview":
                 opts["completed"] = number
             progress(done=number, pending=None, options=opts)
-        ws.save(directory / "groups.json", groups)
+        ws.save(units, groups)
+        check()
         if op != "render":
             if op == "regenerate":
                 progress(dirty=True)
@@ -273,11 +321,12 @@ def synthesize(name, lang, t):
         check()
         out = ws.output(name)
         out.mkdir(exist_ok=True, parents=True)
-        target = out / f"{name}.{lang}.wav"
+        stem = f"{name}.{lang}" + (".original" if original else "")
+        target = out / f"{stem}.wav"
         if opts.get("version"):
             n = 2
             while target.exists():
-                target = out / f"{name}.{lang}.{n:02}.wav"
+                target = out / f"{stem}.{n:02}.wav"
                 n += 1
         report = []
         progress(phase="对齐", done=0)
@@ -310,9 +359,15 @@ def synthesize(name, lang, t):
         )
         for g, r in zip(groups, report):
             g["choice"] = r["choice"]
-        ws.save(directory / "groups.json", groups)
-        ws.save(directory / "alignment.json", report)
-        ws.save(directory / "aligned.srt", grouping.srt(groups, report))
+        ws.save(units, groups)
+        ws.save(
+            directory / ("original-alignment.json" if original else "alignment.json"),
+            report,
+        )
+        ws.save(
+            directory / ("original-aligned.srt" if original else "aligned.srt"),
+            grouping.srt(groups, report),
+        )
         (directory / "mix.wav").replace(target)
         note = out / "README.txt"
         ws.save(
@@ -322,7 +377,11 @@ def synthesize(name, lang, t):
             f"{settings['mode']} · {settings['limit']}x · {len(groups)} 组 · "
             f"偏移警告 {sum(r['level'] >= 2 for r in report)} 组\n\n",
         )
-        progress(output=target.name, dirty=False)
+        progress(
+            output=target.name,
+            output_source="original" if original else "groups",
+            dirty=False,
+        )
     finally:
         if synth is not None:
             synth.client.close()

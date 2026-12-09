@@ -146,6 +146,7 @@ def cleanup_targets(name, kind):
     for lang in LANGS:
         directory = folder(name, lang)
         groups = load(directory / "groups.json", [])
+        groups+=load(directory/"original.json",[])
         selected = {g.get("key") for g in groups if g.get("choice") == "retries"}
         for k in KINDS if kind == "intermediate" else [kind]:
             for path in (directory / k).glob("*.wav"):
