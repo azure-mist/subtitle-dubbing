@@ -101,8 +101,24 @@ def recover():
         for name, data in ws.tasks():
             for lang, t in data["tracks"].items():
                 if t["status"] in ("running", "queued") and not busy(name, lang):
+                    phase = t.get("phase", "")
+                    if phase in ("正在暂停", "正在停止"):
+                        status = "paused" if phase == "正在暂停" else "cancelled"
+                        update(name, lang, status=status, phase="")
+                        continue
+                    reason = (
+                        "工作台退出时仍在排队，尚未执行"
+                        if t["status"] == "queued"
+                        else "工作台在任务完成前退出，未记录具体退出原因"
+                    )
+                    if phase and phase != "等待":
+                        reason += f"。最后阶段为{phase}"
                     update(
-                        name, lang, status="interrupted", phase="上次意外退出，待继续"
+                        name,
+                        lang,
+                        status="interrupted",
+                        phase=reason,
+                        interruption=uuid.uuid4().hex,
                     )
 
 
@@ -130,7 +146,11 @@ def worker(name, lang):
         update(*key, status=stop or "paused", phase="")
     except Exception as exc:
         update(
-            *key, status="error", phase="", error=str(exc)[:400] or type(exc).__name__
+            *key,
+            status="error",
+            phase="",
+            interruption=uuid.uuid4().hex,
+            error=str(exc)[:400] or type(exc).__name__,
         )
     finally:
         with lock:

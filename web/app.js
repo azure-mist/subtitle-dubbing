@@ -20,6 +20,7 @@ function summary(t){
 const btn = (op,title,disabled=false)=>'<button data-op="'+op+'" '+(disabled?'disabled':'')+'>'+title+'</button>'
 const link = (t,kind,title)=>'<a href="'+file(t,kind)+'" download>'+title+'</a>'
 const voiceName = s=>s.replace(/^voice_(\d+)\.wav$/,'官方音色 $1').replace(/(-[a-f0-9]{8})?\.wav$/,'')
+let shared=null, saving=false
 let info, tasks=[], pages=[], pos=0, view=null, timer, loading=0, page='studio', polling=false, pendingPlay=null
 const positions=new Map()
 function toast(msg){
@@ -70,28 +71,25 @@ function selectPage(id){
   if(id==='studio') drawWindow()
 }
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>selectPage(b.dataset.page))
-function persist(){
-  localStorage.setItem('studio-v1',JSON.stringify({pages:pages.map(key),pos}))
-}
 function remember(){
-  if(!current())return
+  if(!view||!current()||key(view)!==key(current()))return
   const top=$('scroll').scrollTop
   const i=Math.max(0, offsets.findLastIndex(x=>x<=top))
   positions.set(key(current()),{i,offset:top-(offsets[i]||0)})
 }
 async function openAt(n){
-  if(!pages[n]) return
+  if(!pages[n]||saving) return
   remember()
   pos=n
   $('issues').checked=false
-  persist()
+
   await loadView()
 }
 async function loadView(){
   const token=++loading,t=current()
   if(!t){
     view=null
-    $('voice').innerHTML=options(info.defaults[$('lang').value])
+    restoreSettings()
     $('filename').textContent='未选择文件'
     $('count').textContent='0 / 0'
 
@@ -102,15 +100,13 @@ async function loadView(){
   const data=await api('task/'+key(t))
   if(token!==loading) return
   view={...t,...data}
-  $('lang').value=t.lang
+  shared??={...data.settings}
+  restoreSettings()
 
   $('filename').textContent=t.name
   $('count').textContent=(pos+1)+' / '+pages.length
   $('prev').disabled=pos===0
   $('next').disabled=pos===pages.length-1
-  $('voice').innerHTML=options(data.settings.voice)
-  for(const id of ['mode','limit','early','gap','threshold']) $(id).value=data.settings[id]
-  settingsUI()
   draw()
   const saved=positions.get(key(t))
   $('scroll').scrollTop=saved?(offsets[saved.i]||0)+saved.offset:0
@@ -143,31 +139,52 @@ function settings(){
   return result
 }
 $('limit').oninput=settingsUI
-for(const id of ['voice','mode','limit','early','gap','threshold']){
-  $(id).onchange=async()=>{
-    settingsUI()
-    if(view && !lockedTask(view)){
-      await act('settings',{settings:settings()})
-    }
-  }
-}
-$('hear').onclick=()=>play('/api/voices/'+enc($('voice').value),voiceName($('voice').value))
-$('lang').onchange=async()=>{
+const settingIds=['mode','limit','early','gap','threshold']
+function restoreSettings(){
+  if(current())$('lang').value=current().lang
   const lang=$('lang').value
-  if(!current()) return loadView()
-  const t=current()
-  if(t.lang===lang) return
+  if(shared&&!info.voices.includes(shared.voice))shared.voice=current()?.settings.voice||info.defaults[lang]
+  $('voice').innerHTML=options(shared?.voice||info.defaults[lang])
+  if(shared)for(const id of settingIds)$(id).value=shared[id]
+  settingsUI()
+}
+async function syncList(lang,values){
+  const items=pages.map(({name,lang,revision})=>({name,lang,revision}))
+  const names=[...new Set(pages.map(t=>t.name))]
+  const selected=current().name
+  await api('settings',{items,lang,settings:values})
+  await refresh(false)
+  pages=names.map(name=>tasks.find(t=>t.name===name&&t.lang===lang))
+  pos=names.indexOf(selected)
+}
+async function changeSettings(){
+  if(saving)return
+  const lang=$('lang').value,values=settings()
+  saving=true
   remember()
+  showProgress()
   try{
-    await api('language/'+enc(t.name)+'/'+lang,{})
-    await refresh(false)
-    const next=tasks.find(x=>x.name===t.name&&x.lang===lang)
-    pages[pos]=next
-    persist()
+    if(current()&&lang!==current().lang)values.voice=info.defaults[lang]
+    if(pages.length)await syncList(lang,values)
+    shared=values
+
     await loadView()
-  }catch(e){$('lang').value=t.lang;throw e}
+  }catch(err){
+    restoreSettings()
+    throw err
+  }finally{saving=false;showProgress()}
+}
+for(const id of ['voice',...settingIds])$(id).onchange=changeSettings
+$('hear').onclick=()=>play('/api/voices/'+enc($('voice').value),voiceName($('voice').value))
+$('lang').onchange=()=>{
+  if(!current())$('voice').innerHTML=options(info.defaults[$('lang').value])
+  return changeSettings()
 }
 async function upload(files){
+  if(saving)return
+  const values=settings()
+  saving=true
+  showProgress()
   const lang=$('lang').value, course=$('course').value
   const added=[],errors=[]
   $('add').disabled=true
@@ -191,12 +208,14 @@ async function upload(files){
       await refresh(false)
       pages=added.map(name=>tasks.find(t=>t.name===name&&t.lang===lang)).filter(Boolean)
       pos=0
-      persist()
+      shared=values
+      try{await syncList(lang,values)}catch(err){errors.push(err.message)}
+
       $('issues').checked=false
       await loadView()
     }
     if(errors.length) toast(errors.join(' / '))
-  }finally{$('add').disabled=false}
+  }finally{saving=false;showProgress()}
 }
 $('add').onclick=()=>$('files').click()
 $('files').onchange=e=>{upload([...e.target.files]);e.target.value=''}
@@ -240,7 +259,7 @@ function row(i){
     '<div class="row"><small class="grow">#'+(i+1)+'　原字幕 '+g.ids[0]+(g.ids.length>1?'–'+g.ids.at(-1):'')+'</small>'+state+'</div>'+
     '<div class="line">'+esc(g.text)+'</div>'+detail+'<div class="row actions">'+
     btn('edit','编辑',locked)+btn('split','拆分',locked||g.ids.length===1)+btn('upmerge','向上合并',locked||!i)+btn('merge','向下合并',locked||i===view.groups.length-1)+
-    '<select aria-label="句组音色" '+(locked?'disabled':'')+'><option value="">'+esc(voiceName(view.settings.voice))+'（跟随）</option>'+options(g.voice)+'</select>'+
+    '<select aria-label="句组音色" '+(locked?'disabled':'')+'><option value="">'+esc(voiceName(shared.voice))+'（跟随）</option>'+options(g.voice)+'</select>'+
     btn('preview','生成试听',locked)+btn('regenerate','重生成',locked)+files+'</div></div></div>'
 }
 function drawWindow(){
@@ -250,11 +269,15 @@ function drawWindow(){
   const end=Math.min(visible.length,Math.max(start+8,offsets.findLastIndex(v=>v<sc.scrollTop+sc.clientHeight)+5))
   if(range===start+':'+end) return
   range=start+':'+end
-  $('rows').innerHTML='<div></div>'+visible.slice(start,end).map(row).join('')+'<div></div>'
+  // Snapshot the anchor before replacing rows. Keep both spacers in the DOM
+  // during layout so the browser cannot clamp a deep scroll to a short list.
+  const top=sc.scrollTop
+  const anchor=offsets.findLastIndex(x=>x<=top)
+  const delta=top-offsets[anchor]
+  const spacer=h=>'<div style="height:'+h+'px"></div>'
+  $('rows').innerHTML=spacer(offsets[start])+visible.slice(start,end).map(row).join('')+spacer(offsets.at(-1)-offsets[end])
   const children=$('rows').children
   for(let i=start;i<end;i++) heights[i]=children[i-start+1].offsetHeight
-  const anchor=offsets.findLastIndex(x=>x<=sc.scrollTop)
-  const delta=sc.scrollTop-offsets[anchor]
   measure()
   children[0].style.height=offsets[start]+'px'
   children[children.length-1].style.height=(offsets.at(-1)-offsets[end])+'px'
@@ -265,7 +288,8 @@ window.onresize=()=>{range='';drawWindow()}
 $('issues').onchange=()=>{$('scroll').scrollTop=0;draw()}
 async function act(action,extra={}){
   const t=view
-  if(!t) return
+  if(!t||saving||key(t)!==key(current())) return
+  if(['preview','regenerate'].includes(action))extra.settings=shared
   remember()
   await command(t,action,{revision:t.revision,...extra})
   await refresh(false)
@@ -324,7 +348,7 @@ async function groupFiles(scope){
   }
   const list=scope==='all'?[...pages]:[current()]
   const existing=list.filter(hasGroups).length
-  const msg=scope==='all'?'将按工作台顺序对 '+list.length+' 个文件分别分组，使用每个文件当前的配音语言。':'将对当前文件分组。'
+  const msg=scope==='all'?'将按工作台顺序对 '+list.length+' 个文件分别分组，统一使用当前配音语言。':'将对当前文件分组。'
   if((existing||scope==='all')&&!confirm(msg+(existing?'其中 '+existing+' 个文件已有句组，分组成功后将替换这些句组和手动编辑。':'')+'继续吗？'))return
   submitting=true
   paintControls()
@@ -366,7 +390,7 @@ $('pick').onclick=async e=>{
       const n=source==='original'?view.rows.length:view.groups.length
       pendingPlay={key:key(list[0]),kind:'previews',source,indices:Array.from({length:Math.min(3,n)},(_,i)=>i)}
     }
-    await api('start',{items,button,source,version:$('version').checked})
+    await api('start',{items,button,source,settings:shared,version:$('version').checked})
     remember()
     await refresh(false)
     await loadView()
@@ -375,22 +399,22 @@ $('pick').onclick=async e=>{
 }
 for(const id of Object.keys(titles))$(id).onclick=()=>choose(id)
 function paintControls(){
-  const run=activeSet(), operation=run||playback
-  const t=current(), grouping=runningGroup()
+  const t=current(),run=activeSet(),operation=run||playback
+  const grouping=runningGroup()
   for(const [scope,button] of Object.entries(groupButtons)){
-    const selected=grouping&&(grouping.options.scope||'current')===scope
+    const selected=t&&grouping&&(grouping.options.scope||'current')===scope
     const targets=scope==='all'?pages:[t]
     button.classList.toggle('danger',!!selected)
-    button.disabled=submitting||!!operation||(grouping?!selected||grouping.phase==='正在停止':
+    button.disabled=saving||submitting||!!operation||(grouping?!selected||grouping.phase==='正在停止':
       !targets.length||targets.some(x=>!x?.grouped||lockedTask(x)))
     button.textContent=selected?(grouping.phase==='正在停止'?'正在停止':scope==='all'?'停止全部分组':'停止当前分组'):
       scope==='all'?'全部文件分组':'当前文件分组'
   }
   for(const button of Object.keys(titles)){
     const element=$(button),slot=element.parentNode
-    const selected=operation?.button===button
+    const selected=t&&operation?.button===button
     element.hidden=selected
-    element.disabled=!!operation||!!grouping||submitting||(button==='batch'?!pages.length||pages.some(x=>lockedTask(x)||!x.grouped):!t||!t.grouped||lockedTask(t))
+    element.disabled=saving||!!operation||!!grouping||submitting||(button==='batch'?!pages.length||pages.some(x=>lockedTask(x)||!x.grouped):!t||!t.grouped||lockedTask(t))
     let toggle=slot.querySelector('[data-toggle]')
     if(!selected){
       if(toggle){toggle.remove();slot.querySelector('.danger').remove()}
@@ -446,18 +470,24 @@ function controls(t){
   return ['error','interrupted'].includes(t.status)&&t.operation!=='missing'?btn('resume','继续'):''
 }
 function showProgress(){
-  const t=current(), locked=!view||lockedTask(t)||!view.grouped
-  for(const id of ['mode','early','gap','threshold','limit','voice']) $(id).disabled=locked
+  const t=current(), locked=saving||submitting||pages.some(x=>lockedTask(x)||!x.grouped)
+  for(const id of ['lang','version','voice',...settingIds]) $(id).disabled=locked
+  $('add').disabled=saving
+  $('prev').disabled=saving||pos===0
+  $('next').disabled=saving||pos>=pages.length-1
+  $('rows').inert=saving
   paintControls()
   const run=activeSet()
   const grouping=runningGroup()
-  const active=run?.members.find(x=>x.status==='running')||run?.members[0]||grouping||t
+  const active=run?.members.find(x=>x.status==='running')||run?.members[0]||grouping
   const groupLabel=grouping?.options.scope==='all'?'分组 '+(grouping.options.order+1)+' / '+grouping.options.size+' · ':''
-  $('status').title=(active?.fallbacks||[]).map(f=>'第 '+f.start+'–'+f.end+' 条 · '+f.reason).join('\n')
-  $('status').textContent=active?groupLabel+((run||grouping)?active.name+' · ':'')+summary(active):'等待上传'
+  $('background').hidden=!t||!active||!!(t&&key(t)===key(active))
+  $('background').textContent=active?'后台 · '+groupLabel+active.name+' · '+summary(active):''
+  $('status').title=(t?.fallbacks||[]).map(f=>'第 '+f.start+'–'+f.end+' 条 · '+f.reason).join('\n')
+  $('status').textContent=t?((active&&key(active)===key(t))?groupLabel:'')+t.name+' · '+summary(t):'等待上传'
   $('controls').innerHTML=t&&!run&&!(t.operation==='group'&&busy(t))?controls(t):''
-  $('progress').max=active?.total||1
-  $('progress').value=active?.done||0
+  $('progress').max=t?.total||1
+  $('progress').value=t?.done||0
   const batch=pages.filter(p=>p.output).map(p=>[p.name,p.lang])
   $('downloads').innerHTML=!t?'':(hasGroups(t)?link(t,'groups','分组字幕'):'')+
     (t.output?link(t,'output',t.dirty?'上次成品':'下载 WAV')+btn('listen','播放成品')+btn('outputs','成品目录'):'')+
@@ -482,7 +512,14 @@ async function taskAction(e){
   if(!t)return refresh(false)
   if(op==='open'){
     let index=pages.findIndex(p=>key(p)===key(t))
-    if(index<0)index=pages.push(t)-1
+    if(index<0&&current()?.lang===t.lang)index=pages.push(t)-1
+    if(index<0){
+      remember()
+      pages=[t]
+      pos=0
+      shared={...t.settings}
+      index=0
+    }
     selectPage('studio')
     return openAt(index)
   }
@@ -554,17 +591,64 @@ $('audioFile').onchange=async e=>{
   await getInfo()
   await loadView()
 }
+function offerRecovery(){
+  const labels={group:'字幕分组',preview:'试听',render:'配音',regenerate:'重生成'}
+  const batches=new Map()
+  const token=t=>t.interruption||[key(t),t.revision,t.status,t.operation].join('|')
+  const dismissed=new Set(JSON.parse(localStorage.getItem('studio-dismissed')||'[]'))
+  const interrupted=tasks.filter(t=>['interrupted','error'].includes(t.status)&&labels[t.operation])
+  for(const t of interrupted){
+    if(dismissed.has(token(t)))continue
+    const id=t.options?.run_id||key(t)
+    if(!batches.has(id))batches.set(id,[])
+    batches.get(id).push(t)
+  }
+  if(!batches.size)return
+  const dialog=$('recovery')
+  $('later').onclick=()=>dialog.close()
+  dialog.onclose=()=>localStorage.setItem('studio-dismissed',JSON.stringify(interrupted.map(token)))
+  for(const list of batches.values()){
+    list.sort((a,b)=>(a.options?.order||0)-(b.options?.order||0))
+    const section=document.createElement('section')
+    for(const t of list){
+      const title=document.createElement('strong'),reason=document.createElement('p')
+      title.textContent=[t.name,t.lang==='zh'?'中文':'英文',labels[t.operation],t.done+' / '+t.total].join(' · ')
+      reason.textContent=t.error||t.phase||'工作台退出前任务未完成，未记录具体原因'
+      section.append(title,reason)
+    }
+    const resume=document.createElement('button')
+    resume.className='primary'
+    resume.textContent=list.length>1?'继续本批 '+list.length+' 个文件':'继续任务'
+    resume.onclick=async()=>{
+      const buttons=dialog.querySelectorAll('button')
+      buttons.forEach(b=>b.disabled=true)
+      try{
+        await api('recover',list.map(({name,lang,revision,interruption})=>({name,lang,revision,interruption})))
+        await refresh(false)
+        pages=list.map(t=>tasks.find(x=>key(x)===key(t))).filter(Boolean)
+        pos=0
+        shared={...current().settings}
+        $('version').checked=!!current().options?.version
+        dialog.close()
+        await loadView()
+      }catch(err){
+        const message=document.createElement('p')
+        message.textContent=err.message
+        section.append(message)
+      }finally{buttons.forEach(b=>b.disabled=false)}
+    }
+    section.append(resume)
+    $('interrupted').append(section)
+  }
+  dialog.showModal()
+}
 async function init(){
   await getInfo()
   await refresh(false)
-  const saved=JSON.parse(localStorage.getItem('studio-v1')||'{}')
-  pages=(saved.pages||[]).map(k=>tasks.find(t=>key(t)===k)).filter(Boolean)
-  if(!pages.length && tasks.length)pages=[tasks[0]]
-  pos=Math.max(0,Math.min(saved.pos||0,pages.length-1))
-  settingsUI()
   await loadView()
+  offerRecovery()
   setInterval(async()=>{
-    if(polling || document.hidden)return
+    if(polling || saving || document.hidden)return
     polling=true
     try{await refresh()}catch(e){toast(e.message)}finally{polling=false}
   },1600)

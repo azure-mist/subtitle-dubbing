@@ -224,6 +224,26 @@ class StudioTests(unittest.TestCase):
         self.do("resume")
         self.assertEqual(self.calls[4:], [g["text"]])
 
+    def test_recovery_reason_and_stale_request(self):
+        self.do("render")
+        jobs.update("C_L01", "en", status="running", phase="合成片段")
+        jobs.recover()
+        t = self.detail()
+        self.assertIn("合成片段", t["phase"])
+        item = dict(name="C_L01", lang="en", revision=t["revision"], interruption="old")
+        self.assertEqual(self.client.post("/api/recover", json=[item]).status_code, 409)
+        item["interruption"] = t["interruption"]
+        self.assertEqual(self.client.post("/api/recover", json=[item]).status_code, 200)
+        self.wait()
+        self.assertEqual(self.detail()["status"], "done")
+        self.assertEqual(self.client.post("/api/recover", json=[item]).status_code, 409)
+
+    def test_recover_respects_manual_stop(self):
+        for phase, expected in (("正在暂停", "paused"), ("正在停止", "cancelled")):
+            jobs.update("C_L01", "en", status="running", phase=phase)
+            jobs.recover()
+            self.assertEqual(self.detail()["status"], expected)
+
     def test_cleanup_and_foreign_origin(self):
         self.do("preview")
         self.do("render")
@@ -398,6 +418,45 @@ class StudioTests(unittest.TestCase):
             result["fallbacks"], [dict(start=1, end=4, reason="模型遗漏字幕")]
         )
         self.assertIn("第 1–4 条", result["notice"])
+
+    def test_batch_settings_and_language(self):
+        self.upload(self.data + b"\n", "new")
+        names = ["C_L01", "C_L01_02"]
+        items = [dict(name=n, lang="en", revision=1) for n in names]
+        settings = dict(
+            voice="demo.wav",
+            mode="strict",
+            limit=1.75,
+            gap=230,
+            early=120,
+            threshold=640,
+        )
+        payload = dict(items=items, lang="zh", settings=settings)
+        items[1]["revision"] = 99
+        self.assertEqual(
+            self.client.post("/api/settings", json=payload).status_code, 409
+        )
+        self.assertFalse((ws.folder(names[0], "zh") / "rows.json").exists())
+        items[1]["revision"] = 1
+        response = self.client.post("/api/settings", json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        for n in names:
+            self.assertEqual(jobs.state(n, "zh")["settings"], settings)
+            self.assertEqual(jobs.state(n, "en")["settings"]["mode"], "natural")
+            self.assertFalse(jobs.state(n, "zh")["has_groups"])
+
+    def test_language_missing_keeps_whole_list(self):
+        self.upload(
+            grouping.srt([dict(start=0, end=800, text="Hello.")]).encode(), "new"
+        )
+        items = [dict(name=n, lang="en", revision=1) for n in ("C_L01", "C_L01_02")]
+        response = self.client.post(
+            "/api/settings",
+            json=dict(items=items, lang="zh", settings=dict(voice="demo.wav")),
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("C_L01_02", response.text)
+        self.assertFalse((ws.folder("C_L01", "zh") / "rows.json").exists())
 
     def test_group_scope_validation_and_order(self):
         self.upload(self.data + b"\n", "new")

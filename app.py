@@ -262,6 +262,70 @@ class WorkItem(BaseModel):
     revision: int
 
 
+class BatchSettings(BaseModel):
+    items: list[WorkItem] = Field(min_length=1)
+    lang: Literal["zh", "en"]
+    settings: Settings
+
+
+@app.post("/api/settings")
+def batch_settings(request: BatchSettings):
+    lang = request.lang
+    with jobs.lock:
+        if request.settings.voice not in voices():
+            raise HTTPException(400, "音色无效")
+        # Validate the entire list before creating tracks or invalidating previews.
+        for item in request.items:
+            name = item.name
+            root = ws.folder(name)
+            meta = ws.load(root / "run.json")
+            tracks = meta["tracks"]
+            current = tracks.get(item.lang)
+            if not current or current["revision"] != item.revision:
+                raise HTTPException(409, f"{name} 已更新，请刷新后重试")
+            jobs.idle(name)
+            for target in (current, tracks.get(lang)):
+                if target and (target["status"] == "paused" or not target["grouped"]):
+                    raise HTTPException(409, f"{name} 请先结束当前任务")
+            if lang not in tracks:
+                cues = parse((root / meta["source"]).read_bytes())
+                if not any(c[lang] for c in cues):
+                    raise HTTPException(400, f"{name} 没有所选语言的字幕，未切换")
+        for name in dict.fromkeys(x.name for x in request.items):
+            if lang not in ws.load(ws.folder(name) / "run.json")["tracks"]:
+                begin(name, lang)
+            apply_settings(name, lang, request.settings)
+    return {}
+
+
+def apply_settings(name, lang, settings):
+    if jobs.state(name, lang)["settings"] != settings.model_dump():
+        action(name, lang, Command(action="settings", settings=settings))
+
+
+class RecoveryItem(WorkItem):
+    interruption: str | None = None
+
+
+@app.post("/api/recover")
+def resume_interrupted(items: list[RecoveryItem]):
+    with jobs.lock:
+        if not items or len({(i.name.casefold(), i.lang) for i in items}) != len(items):
+            raise HTTPException(400, "恢复列表无效")
+        for item in items:
+            _, t = track(item.name, item.lang)
+            if (
+                t["status"] not in ("interrupted", "error")
+                or t["operation"] not in ("group", "render", "preview", "regenerate")
+                or t["revision"] != item.revision
+                or t.get("interruption") != item.interruption
+            ):
+                raise HTTPException(409, f"{item.name} 状态已变化，请到任务管理查看")
+        for item in items:
+            jobs.control(item.name, item.lang, "resume")
+    return {}
+
+
 class GroupRequest(BaseModel):
     items: list[WorkItem] = Field(min_length=1)
     scope: Literal["current", "all"]
@@ -318,6 +382,7 @@ def group_files(request: GroupRequest):
 
 
 class Start(BaseModel):
+    settings: Settings | None = None
     items: list[WorkItem] = Field(min_length=1)
     source: Literal["original", "groups"]
     button: Literal["trial", "generate", "batch"]
@@ -343,10 +408,14 @@ def start(request: Start):
                 raise HTTPException(409, "请先刷新或结束暂停中的任务")
             if request.source == "groups" and not has_groups(t):
                 raise HTTPException(409, f"{x.name} 尚未分组")
-            if t["settings"]["voice"] not in voices():
+            if (
+                request.settings.voice if request.settings else t["settings"]["voice"]
+            ) not in voices():
                 raise HTTPException(400, f"{x.name} 缺少参考音色")
         run_id = uuid.uuid4().hex
         for order, k in enumerate(keys):
+            if request.settings:
+                apply_settings(*k, request.settings)
             d, t = track(*k)
             count = len(
                 ws.load(

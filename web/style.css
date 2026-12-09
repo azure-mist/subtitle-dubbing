@@ -46,6 +46,9 @@ output{color:var(--ink);font-weight:600}.foot,.entry{padding:16px 20px;margin:14
 #launchers button:disabled{color:#9398a9;background:#f2f3f7;border-color:#e4e6ed;opacity:1}
 button.danger{color:#b63145;border-color:#edc4cd;background:#fff6f7}
 dialog{width:min(420px,94vw);border:1px solid var(--edge);border-radius:16px;color:inherit;padding:24px;box-shadow:0 20px 80px #22234430}
+#interrupted{max-height:52vh;overflow:auto;margin-bottom:16px}
+#interrupted section{padding:12px 0;border-top:1px solid var(--edge);overflow-wrap:anywhere}
+#interrupted p{margin:4px 0 12px}
 dialog::backdrop{background:#17193255}
 dialog p{margin:9px 0 16px;overflow-wrap:anywhere}
 dialog [data-source]{display:grid;gap:4px;width:100%;text-align:left;margin-top:10px;padding:14px}
