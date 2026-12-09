@@ -144,14 +144,7 @@ def group(name, lang, track, model):
     rows = ws.load(directory / "rows.json")
     old = ws.load(directory / "previous.json")
     smart = track["smart"]
-    keep = (
-        grouping.retained(old, rows, lang)
-        if old and smart and not track["options"].get("reset")
-        else {}
-    )
-    voices = {}
-    if old:
-        voices = {n: g["voice"] for g in old["groups"] for n in g["ids"]}
+    keep, voices = grouping.reuse(old, rows, lang, smart, track["options"].get("reset"))
     checkpoint = directory / "grouping.json"
     groups = ws.load(checkpoint, [])
     count = sum(len(g["ids"]) for g in groups)
@@ -171,12 +164,16 @@ def group(name, lang, track, model):
     ):
         groups.extend(batch)
         count += sum(len(g["ids"]) for g in batch)
-        if smart or count % 40 == 0 or count == len(rows):
+        if (smart and len(batch) > 1) or count % 40 == 0 or count == len(rows):
             ws.save(checkpoint, groups)
             update(name, lang, done=count)
     for g in groups:
         g.setdefault("uid", uuid.uuid4().hex)
     ws.save_groups(directory, groups)
+    current = {g.get("key") for g in groups}
+    for p in (directory / "previews").glob("*.wav"):
+        if p.stem not in current:
+            ws.inside(directory, p).unlink(missing_ok=True)
     update(name, lang, grouped=True, done=len(groups), total=len(groups), dirty=True)
     checkpoint.unlink(missing_ok=True)
     (directory / "previous.json").unlink(missing_ok=True)
@@ -188,6 +185,7 @@ def synthesize(name, lang, t):
     opts = t["options"]
     op = t["operation"]
     indices = opts.get("indices") or list(range(len(groups)))
+    completed = opts.get("completed", 0) if op == "preview" else 0
     available = ws.voices()
     settings = t["settings"]
     digests = {}
@@ -217,6 +215,8 @@ def synthesize(name, lang, t):
         tmp.unlink(missing_ok=True)
         progress(pending=[i, kind, key])
         preview = ws.audio(directory, "previews", key)
+        if preview.exists() and not engine.valid(preview):
+            preview.unlink(missing_ok=True)
         if kind == "clips" and not force and engine.valid(preview):
             shutil.copyfile(preview, tmp)
         else:
@@ -227,7 +227,6 @@ def synthesize(name, lang, t):
             tmp.unlink(missing_ok=True)
             raise ValueError(f"第 {i + 1} 组生成的音频无效")
         tmp.replace(path)
-        progress(pending=None)
         return path
 
     try:
@@ -246,7 +245,7 @@ def synthesize(name, lang, t):
             check()
             g = groups[i]
             if op == "preview":
-                render(i, "previews", True)
+                render(i, "previews", number > completed)
                 g["preview"] = g["key"]
             else:
                 path = render(i, "clips", op == "regenerate")
@@ -263,7 +262,9 @@ def synthesize(name, lang, t):
                 items.append((SimpleNamespace(number=i + 1, **g), path))
             if op != "render" or number % 16 == 0:
                 ws.save(directory / "groups.json", groups)
-            progress(done=number)
+            if op == "preview":
+                opts["completed"] = number
+            progress(done=number, pending=None, options=opts)
         ws.save(directory / "groups.json", groups)
         if op != "render":
             if op == "regenerate":
@@ -285,7 +286,9 @@ def synthesize(name, lang, t):
             check()
             if groups[i].get("manual") or original.parent.name == "retries":
                 return None
-            return render(i, "retries")
+            candidate = render(i, "retries")
+            progress(pending=None)
+            return candidate
 
         def tick(n):
             if n % 10 == 0 or n == len(items):

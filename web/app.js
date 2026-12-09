@@ -199,7 +199,7 @@ let visible=[], offsets=[], source=new Map(), range='', heights=[], raf
 function draw(){
   const groups=view?.groups||[],rows=view?.rows||[]
   source=new Map(rows.map(r=>[r.number,r]))
-  visible=groups.map((g,i)=>i).filter(i=>!$('issues').checked||groups[i].timing?.level>=2)
+  visible=groups.map((g,i)=>i).filter(i=>!$('issues').checked||groups[i].timing?.level>=2||(view.settings.mode==='natural' && groups[i].timing?.over>view.settings.threshold))
   $('sourceTitle').textContent='原始字幕 · '+rows.length+' 条'
   $('groupTitle').textContent='生成句组 · '+groups.length+' 组'
   $('stats').textContent=groups.some(g=>g.timing)?levels.map((l,i)=>l+' '+groups.filter(g=>g.timing?.level===i).length).join('　'):''
@@ -223,7 +223,7 @@ function row(i){
     const r=source.get(n)
     return '<div class="cue"><small>'+n+'　'+clock(r.start)+' → '+clock(r.end)+'</small>'+esc(r[view.lang])+'</div>'
   }).join('')
-  const state=t?'<span class="tag l'+t.level+'">'+levels[t.level]+' · '+(t.offset>0?'+':'')+t.offset+' ms</span>':''
+  const state=t?'<span class="tag l'+t.level+'">'+levels[t.level]+' · '+(t.offset>0?'+':'')+t.offset+' ms</span>'+(view.settings.mode==='natural'&&t.over>view.settings.threshold?'<span class="tag l2">超时 '+t.over+' ms</span>':''):''
   const detail=t?'<small>窗口 '+((g.end-g.start)/1000).toFixed(2)+' s　原声 '+(t.duration/1000).toFixed(2)+' s　'+t.speed+'×　实读 '+((t.end-t.start)/1000).toFixed(2)+' s</small>':''
   const files=g.files.map(k=>btn('play-'+k,(g.choice===k?'✓ ':'')+audioNames[k])+
     (g.choice!==k?btn('select-'+k,'采用',locked):'')).join('')
@@ -307,18 +307,21 @@ function showProgress(){
   $('controls').innerHTML=t?controls(t):''
   $('progress').max=t?.total||1
   $('progress').value=t?.done||0
+  const batch=pages.filter(p=>p.output).map(p=>[p.name,p.lang])
   $('downloads').innerHTML=!t?'':(t.grouped?link(t,'groups','分组字幕'):'')+
     (t.output?link(t,'output',t.dirty?'上次成品':'下载 WAV')+btn('listen','播放成品')+btn('outputs','成品目录'):'')+
-    (t.output&&!t.dirty?link(t,'aligned','同步字幕'):'')+btn('runs','任务目录')
+    (t.output&&!t.dirty?link(t,'aligned','同步字幕'):'')+btn('runs','任务目录')+(batch.length>1?'<a href="/api/batch.zip?items='+enc(JSON.stringify(batch))+'" download>批量下载 ZIP</a>':'')
 }
 function manage(t,kind,confirm=false){
   return api('manage?'+new URLSearchParams({name:t?.name||'',kind,confirm}),{})
 }
 function drawTasks(){
+  const choices=new Map([...$('tasks').querySelectorAll('.entry')].map(el=>[el.dataset.key,el.querySelector('select').value]))
   $('tasks').innerHTML=tasks.map(t=>'<article class="card entry" data-key="'+key(t)+'"><div class="row"><strong class="grow">'+esc(t.name)+' · '+t.lang.toUpperCase()+'</strong><span class="tag '+(t.error?'l3':'')+'">'+esc(summary(t))+'</span></div><div class="row">'+
     btn('open','打开任务')+controls(t)+btn('runs','任务目录')+
     (t.output?btn('outputs','成品目录')+link(t,'output','下载 WAV'):'')+
     '<span class="grow"></span><select aria-label="清理范围"><option value="previews">试听记录</option><option value="retries">未选候选</option><option value="intermediate">全部中间音频</option><option value="task">整个任务，保留成品</option><option value="all">整个任务和成品</option></select>'+btn('clean','清理',busy(t))+'</div></article>').join('')||'<div class="empty">还没有本地任务</div>'
+  for(const entry of $('tasks').querySelectorAll('.entry'))if(choices.has(entry.dataset.key))entry.querySelector('select').value=choices.get(entry.dataset.key)
 }
 async function taskAction(e){
   const op=e.target.dataset.op

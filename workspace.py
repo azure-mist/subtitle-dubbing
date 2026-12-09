@@ -22,6 +22,8 @@ KINDS = ("clips", "previews", "retries")
 
 
 def inside(base, path):
+    if path.is_symlink() or (path.exists() and path.resolve() != path.absolute()):
+        raise HTTPException(400, "不支持链接目录")
     if not path.resolve().is_relative_to(
         base.resolve()
     ) or not base.resolve().is_relative_to(DATA):
@@ -32,7 +34,7 @@ def inside(base, path):
 def check_name(name):
     if (
         not name
-        or len(name) > 130
+        or len(name) > 140
         or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
         or name != name.strip(". ")
         or Path(name).is_reserved()
@@ -47,7 +49,10 @@ def task_name(filename, course):
         "",
         Path(filename).stem,
     )
-    return check_name("_".join(filter(None, [course.strip(), base or "字幕"])))
+    name = check_name("_".join(filter(None, [course.strip(), base or "字幕"])))
+    if len(name) > 96:
+        raise HTTPException(400, "请将任务名缩短到 96 个字符以内")
+    return name
 
 
 def folder(name, lang=None, exists=True):

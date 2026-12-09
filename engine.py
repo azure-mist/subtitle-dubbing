@@ -13,7 +13,7 @@ import soundfile as sf
 from gradio_client import Client, handle_file
 
 ROOT = Path(__file__).resolve().parents[2]
-OFFICIAL = ROOT / "Apps" / "IndexTTS"
+OFFICIAL = Path(os.environ.get("INDEXTTS_HOME", ROOT / "Apps" / "IndexTTS"))
 BACKEND = "http://127.0.0.1:7860/"
 RATE = 22050
 
@@ -32,6 +32,8 @@ class Synthesizer:
     def __init__(self):
         config = backend_config()
         if not config:
+            if not (ROOT / "Apps" / "IndexTTS-WebUI.cmd").is_file():
+                raise RuntimeError("请启动本机 IndexTTS 2.5 WebUI（7860）")
             process = subprocess.Popen(
                 [str(ROOT / "Apps" / "IndexTTS-WebUI.cmd")],
                 cwd=OFFICIAL,
@@ -86,7 +88,7 @@ def valid(path):
                 return False
             pcm = f.readframes(n)
             return len(pcm) == n * 2 and np.any(np.frombuffer(pcm, dtype="<i2"))
-    except (wave.Error, EOFError, OSError, ValueError,struct.error):
+    except (wave.Error, EOFError, OSError, ValueError, struct.error):
         return False
 
 

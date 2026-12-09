@@ -143,32 +143,45 @@ class Session:
         return True
 
 
-def retained(old, rows, lang):
+def reuse(old, rows, lang, smart, reset):
     """Preserve whole unaffected groups, reopening one neighbour at edit boundaries."""
     if not old:
-        return {}
+        return {}, {}
     before = old["rows"]
     match = SequenceMatcher(
         None, [r[lang] for r in before], [r[lang] for r in rows], autojunk=False
     )
     places = {r["number"]: i for i, r in enumerate(before)}
     keep = {}
+    voices = {}
+    mapped = {n: g["voice"] for g in old["groups"] for n in g["ids"]}
     for a, b, n in match.get_matching_blocks():
+        for offset in range(n):
+            voices[rows[b + offset]["number"]] = mapped.get(
+                before[a + offset]["number"], ""
+            )
+        if reset:
+            continue
         for g in old["groups"]:
             left = places[g["ids"][0]]
             right = left + len(g["ids"])
             if (
                 left < a
                 or right > a + n
-                or (left == a and (a or b))
-                or (right == a + n and (right < len(before) or b + n < len(rows)))
+                or (not smart and len(g["ids"]) > 1)
+                or (smart and left == a and (a or b))
+                or (
+                    smart
+                    and right == a + n
+                    and (right < len(before) or b + n < len(rows))
+                )
             ):
                 continue
             i = b + left - a
             updated = make_group(rows[i : i + right - left], lang, g["voice"])
             updated = {**g, **updated, "text": g["text"]}
             keep[i] = updated
-    return keep
+    return keep, voices
 
 
 def generate(rows, lang, smart, session, check, notice, keep, voices, start=0):

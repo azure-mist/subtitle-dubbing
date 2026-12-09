@@ -1,4 +1,8 @@
+import json
 import errno
+import tempfile
+import zipfile
+from starlette.background import BackgroundTask
 import http.client
 import os
 from pathlib import Path
@@ -37,6 +41,11 @@ async def local_only(request, call_next):
     if origin and origin != str(request.base_url).rstrip("/"):
         return PlainTextResponse("仅允许本地同源请求", status_code=403)
     return await call_next(request)
+
+
+@app.get("/api/version")
+def version():
+    return {"version": app.version}
 
 
 @app.get("/api/info")
@@ -143,7 +152,7 @@ def begin(name, lang, smart, reset=False):
         lang, dict(settings=Settings(voice=ws.defaults()[lang]).model_dump())
     )
     old = ws.load(directory / "groups.json")
-    if old:
+    if old and not (directory / "previous.json").exists():
         ws.save(
             directory / "previous.json",
             dict(rows=ws.load(directory / "rows.json"), groups=old),
@@ -210,7 +219,7 @@ def upload(
         meta.update(source="source" + suffix, filename=file.filename, version="1.0.0")
         ws.save(root / meta["source"], raw)
         ws.save(root / "run.json", meta)
-        if oldsource and oldsource != meta["source"]:
+        if oldsource in ("source.srt", "source.vtt") and oldsource != meta["source"]:
             (root / oldsource).unlink(missing_ok=True)
         for other, info in list(meta["tracks"].items()):
             if other != lang:
@@ -383,7 +392,14 @@ def action(name: str, lang: str, c: Command):
             changes.update(settings=settings)
         if op not in ("render", "preview", "regenerate", "settings"):
             edit(d, groups, c)
-            changes.update(dirty=True, status="ready", pending=None, error="",done=len(groups),total=len(groups))
+            changes.update(
+                dirty=True,
+                status="ready",
+                pending=None,
+                error="",
+                done=len(groups),
+                total=len(groups),
+            )
         jobs.update(name, lang, **changes)
         if op in ("render", "preview", "regenerate"):
             indices = (
@@ -422,6 +438,40 @@ def download(name: str, lang: str, kind: str, index: int = 0):
     return FileResponse(p, filename=p.name)
 
 
+@app.get("/api/batch.zip")
+def archive(items: str):
+    try:
+        keys = json.loads(items)
+        if (
+            not isinstance(keys, list)
+            or not keys
+            or not all(
+                isinstance(pair, list)
+                and len(pair) == 2
+                and all(isinstance(s, str) for s in pair)
+                for pair in keys
+            )
+        ):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(400, "任务列表无效")
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as handle:
+        path = Path(handle.name)
+    try:
+        with zipfile.ZipFile(path, "w") as z:
+            for name, lang in dict.fromkeys(map(tuple, keys)):
+                item = download(name, lang, "output")
+                z.write(item.path, item.filename)
+        return FileResponse(
+            path,
+            filename="声轨.zip",
+            background=BackgroundTask(path.unlink, missing_ok=True),
+        )
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+
+
 @app.post("/api/manage")
 def manage(name: str, kind: str, confirm: bool = False):
     with jobs.lock:
@@ -456,7 +506,7 @@ def change_voice(name: str, lang: str = "", label: str = ""):
             if src.parent != CUSTOM:
                 raise HTTPException(400, "只可重命名自定义音色")
             new = ws.check_name(label.strip()) + ".wav"
-            if new in voices():
+            if new.casefold() in {v.casefold() for v in voices()}:
                 raise HTTPException(409, "已有同名音色")
             src.rename(CUSTOM / new)
             for task, data in ws.tasks():
@@ -490,15 +540,14 @@ def workbench_ready(port):
     while time.monotonic() < deadline:
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
         try:
-            connection.request("GET", "/")
+            connection.request("GET", "/api/version")
             response = connection.getresponse()
-            page = response.read(8192).decode("utf-8", errors="replace")
+
             return (
                 response.status == 200
-                and "<title>声轨 · 字幕配音</title>" in page
-                and 'data-version="1.0.0"' in page
+                and json.loads(response.read(1024)).get("version") == app.version
             )
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException, ValueError, AttributeError):
             time.sleep(0.15)
         finally:
             connection.close()
