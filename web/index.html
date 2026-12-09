@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>声轨 · 字幕配音</title>
+<link rel="stylesheet" href="style.css"><script defer src="app.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+<div class="brand"><span class="mark"><i></i><i></i><i></i><i></i><i></i></span>声轨</div>
+<span class="divider"></span><span class="sub">字幕配音工作台</span>
+<div class="spacer"></div><span id="engine">正在连接</span>
+<button class="quiet" id="history" data-icon="history">生成记录</button>
+</div></header>
+<main class="wrap">
+<div class="intro"><h1>字幕配音</h1><span>每份字幕独立生成一条 WAV 音轨</span></div>
+<div class="layout">
+<div class="left">
+<section class="panel">
+<div class="heading"><h2>字幕队列 <span class="badge" id="count">0</span></h2><button class="link" id="demo">载入双语示例</button><button class="quiet" id="clear" hidden>清空</button></div>
+<input type="file" id="files" multiple accept=".srt,.vtt" hidden>
+<button id="drop">
+<svg class="art" viewBox="0 0 164 114" fill="none" aria-hidden="true">
+<ellipse cx="81" cy="99" rx="62" ry="7" fill="#eae6fa"/>
+<g transform="rotate(-12 66 57)"><rect x="34" y="15" width="64" height="79" rx="9" fill="#e5ddff" stroke="#b09ae7" stroke-width="1.6"/><path d="M46 32h39M46 41h26M46 51h38M46 61h24" stroke="#ad98e0" stroke-width="3.4" stroke-linecap="round"/></g>
+<g transform="rotate(8 96 56)"><rect x="65" y="9" width="63" height="85" rx="9" fill="white" stroke="#9d87d7" stroke-width="1.8"/><path d="M77 24h21M77 33h39M77 42h32" stroke="#c4b5eb" stroke-width="3.5" stroke-linecap="round"/></g>
+<rect x="55" y="51" width="83" height="43" rx="12" fill="#7152d8"/><path d="M68 71v4m7-10v15m7-20v25m7-17v10m7-14v17m7-22v27m7-18v9m7-13v17m7-10v4" stroke="white" stroke-width="3.2" stroke-linecap="round"/>
+<path d="M18 39v12m-6-6h12m119-20v10m-5-5h10" stroke="#a38ce4" stroke-width="2.5" stroke-linecap="round"/>
+</svg>
+<strong>拖入字幕文件，或<span>点击选择</span></strong>
+<small>支持 SRT、VTT，可一次导入多个文件</small>
+</button>
+<div id="fileList"></div>
+<div id="summary" hidden></div>
+</section>
+<section class="panel" id="preview" hidden>
+<div class="heading"><h2>选读预览</h2><span id="selected"></span></div>
+<div id="tips"></div><div id="cues"></div>
+<div class="pager"><button id="prev" class="quiet">上一页</button><span id="page"></span><button id="next" class="quiet">下一页</button></div>
+</section>
+<section class="panel" id="results" hidden><div class="heading"><h2 id="resultTitle">生成进度</h2><button class="link" id="stop">停止任务</button><button class="link" id="resume" hidden>继续生成</button><a id="zip" hidden>全部下载 ZIP</a></div><div id="progress"></div></section>
+</div>
+<aside><section class="panel settings"><div class="heading"><h2>配音设置</h2><button class="quiet" id="reset" data-icon="reset">重置</button></div>
+<fieldset id="options">
+<label>选读语言</label>
+<div class="segments" id="language"><button data-lang="zh" aria-pressed="true">只读中文</button><button data-lang="en" aria-pressed="false">只读英文</button></div>
+<div class="row"><label for="voice">参考音色</label><button class="link" id="upload" data-icon="upload">导入音色</button></div>
+<input type="file" id="audio" accept=".wav,.mp3,.flac,.ogg" hidden>
+<select id="voice" aria-label="参考音色"></select>
+<div class="sound"><button id="play" aria-label="试听音色" data-icon="play"></button><canvas id="wave" width="480" height="80"></canvas><span id="duration">0:00</span></div>
+<label for="mode">时间轴对齐</label>
+<select id="mode"><option value="natural">自然对齐</option><option value="strict">严格对齐</option><option value="free">自由朗读</option></select>
+<p id="explain"></p>
+<div id="speedBox"><div class="row"><label for="speed">语速上限</label><output id="limit">1.25×</output></div><input type="range" id="speed" min="1" max="2" step=".05" value="1.25"></div>
+</fieldset>
+<div class="actions"><button class="light" id="trial" disabled data-icon="headphones">试听前 3 句</button><button class="primary" id="generate" disabled data-icon="wave">开始配音</button></div>
+</section></aside>
+</div>
+</main>
+<dialog><div class="heading"><h2>生成记录</h2><button class="quiet" id="close">关闭</button></div><div id="past"></div></dialog>
+<div id="toast" hidden role="status"></div>
+</body></html>
