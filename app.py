@@ -1,9 +1,14 @@
+import errno
+import http.client
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
+import socket
+import sys
 import threading
+import time
 from typing import Literal
 import uuid
 import zipfile
@@ -260,7 +265,55 @@ def download(job: str, index: int):
 
 app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
 
-if __name__ == "__main__":
+def workbench_ready(port):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            connection.request("GET", "/")
+            response = connection.getresponse()
+            page = response.read(8192).decode("utf-8", errors="replace")
+            return (response.status == 200 and "<title>声轨 · 字幕配音</title>" in page
+                    and 'id="generate"' in page)
+        except (OSError, http.client.HTTPException):
+            time.sleep(0.15)
+        finally:
+            connection.close()
+    return False
+
+
+def launch(port, open_browser):
     import uvicorn
     os.environ["NO_PROXY"] = "localhost,127.0.0.1"
-    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("DUBBING_PORT", "7861")))
+    url = f"http://127.0.0.1:{port}/"
+    # Keep the socket reserved through Uvicorn startup, even for simultaneous clicks.
+    with socket.socket() as listener:
+        try:
+            listener.bind(("127.0.0.1", port))
+        except OSError as exc:
+            if exc.errno not in (errno.EADDRINUSE, errno.EACCES, 10048, 10013):
+                raise
+            if not workbench_ready(port):
+                print(f"端口 {port} 已被占用或不可用，无法确认是字幕配音工作台。请检查端口或设置 DUBBING_PORT。")
+                return 1
+            print(f"字幕配音工作台已运行，复用 {url}")
+            if open_browser:
+                open_page(url)
+            return 0
+        print(f"字幕配音工作台 {url}，请保留此窗口。")
+        listener.listen()
+        if open_browser:
+            threading.Thread(target=open_page, args=(url,), daemon=True).start()
+        config = uvicorn.Config(app, host="127.0.0.1", port=port)
+        uvicorn.Server(config).run(sockets=[listener])
+        return 0
+
+
+def open_page(url):
+    import webbrowser
+    if not webbrowser.open(url):
+        print(f"请在浏览器中打开 {url}")
+
+
+if __name__ == "__main__":
+    sys.exit(launch(int(os.environ.get("DUBBING_PORT", "7861")), "--open-browser" in sys.argv))

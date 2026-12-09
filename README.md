@@ -1,6 +1,8 @@
 # 声轨 · 字幕配音
 
-双击 [启动字幕配音.cmd](启动字幕配音.cmd)，在浏览器打开 [本机工作台](http://127.0.0.1:7861)。只监听本机。程序复用 D:\AI\Envs\IndexTTS\main 的 Python 3.11 和官方 v2.5.0 的 uv.lock（webui 扩展），通过 Gradio 客户端调用本机 7860 的 gen_single。需要 PATH 中有 FFmpeg。第一次生成时如未检测到服务，自动调用 D:\AI\Apps\IndexTTS-WebUI.cmd，模型路径由该启动器指定。
+双击 [启动字幕配音.cmd](启动字幕配音.cmd) 自动打开 [本机工作台](http://127.0.0.1:7861)。首次启动时保留服务窗口。重复双击会打开正在运行的工作台，新窗口自动退出。关闭浏览器标签页后服务仍可使用。
+
+只监听本机。程序复用 D:\AI\Envs\IndexTTS\main 的 Python 3.11 和官方 v2.5.0 的 uv.lock（webui 扩展），通过 Gradio 客户端调用本机 7860 的 gen_single。需要 PATH 中有 FFmpeg。第一次生成时如未检测到服务，自动调用 D:\AI\Apps\IndexTTS-WebUI.cmd，模型路径由该启动器指定。
 
 ## 使用
 
