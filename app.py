@@ -1,8 +1,6 @@
 import errno
 import http.client
-import json
 import os
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import socket
@@ -11,41 +9,34 @@ import threading
 import time
 from typing import Literal
 import uuid
-import zipfile
 
 from fastapi import FastAPI, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from captions import parse
-from engine import OFFICIAL, ROOT, Synthesizer, assemble, backend_config, cache_key
+from engine import backend_config
+import engine
+import jobs
+import grouping
+import workspace as ws
+from workspace import CUSTOM, voices
 
 WEB = Path(__file__).parent / "web"
-DATA = Path(os.environ.get("DUBBING_WORKSPACE", ROOT / "Workspaces" / "subtitle-dubbing"))
-CACHE = DATA / "clips"
-CUSTOM = DATA / "voices"
-app = FastAPI(docs_url=None, redoc_url=None)
+app = FastAPI(docs_url=None, redoc_url=None, version="1.0.0")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
-worker = ThreadPoolExecutor(max_workers=1)
-events = {}
-lock = threading.Lock()
 
 
 @app.middleware("http")
 async def local_only(request, call_next):
     origin = request.headers.get("origin")
+    if request.method == "POST" and request.headers.get("x-workbench") != "1":
+        return PlainTextResponse("缺少本地工作台标识", status_code=403)
     if origin and origin != str(request.base_url).rstrip("/"):
-        from fastapi.responses import PlainTextResponse
         return PlainTextResponse("仅允许本地同源请求", status_code=403)
     return await call_next(request)
-
-
-def voices():
-    choices = {p.name: p for p in sorted((OFFICIAL / "examples").glob("voice_*.wav"))}
-    choices.update({p.name: p for p in sorted(CUSTOM.glob("*.wav"))})
-    return choices
 
 
 @app.get("/api/info")
@@ -54,7 +45,13 @@ def info():
         online = bool(backend_config())
     except Exception:
         online = False
-    return dict(online=online, voices=list(voices()))
+    return dict(
+        online=online,
+        voices=list(voices()),
+        defaults=ws.defaults(),
+        model=grouping.MODEL,
+        version="1.0.0",
+    )
 
 
 @app.get("/api/voices/{name}")
@@ -67,6 +64,7 @@ def reference(name: str):
 @app.post("/api/voices")
 def upload_voice(file: UploadFile):
     import subprocess
+
     CUSTOM.mkdir(parents=True, exist_ok=True)
     name = safe_stem(file.filename) + "-" + uuid.uuid4().hex[:8] + ".wav"
     target = CUSTOM / name
@@ -75,15 +73,35 @@ def upload_voice(file: UploadFile):
         raise HTTPException(400, "参考音频最大 32 MB")
     try:
         audio = subprocess.run(
-            ["ffmpeg", "-v", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0",
-             "-t", "30", "-ac", "1", "-ar", "24000", "-f", "s16le", "pipe:1"],
-            input=data, capture_output=True, timeout=40, check=True,
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "pipe",
+                "-i",
+                "pipe:0",
+                "-t",
+                "30",
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ],
+            input=data,
+            capture_output=True,
+            timeout=40,
+            check=True,
         ).stdout
     except subprocess.SubprocessError:
         raise HTTPException(400, "音频解码失败，请换用 WAV 或 MP3")
     if len(audio) < 48000:
         raise HTTPException(400, "参考音频至少需要 1 秒")
     import wave
+
     with wave.open(str(target), "wb") as wav:
         wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
         wav.writeframes(audio)
@@ -95,175 +113,377 @@ def safe_stem(name):
     return stem[:65] or "字幕"
 
 
-@app.post("/api/parse")
-def preview(file: UploadFile):
-    if Path(file.filename).suffix.lower() not in {".srt", ".vtt"}:
-        raise HTTPException(400, "请选择 SRT 或 VTT 字幕")
+class Settings(BaseModel):
+    voice: str
+    mode: Literal["natural", "strict", "free"] = "natural"
+    limit: float = Field(default=1.5, ge=1, le=2)
+    early: int = Field(default=500, ge=0, le=500)
+    gap: int = Field(default=150, ge=0, le=1000)
+    threshold: int = Field(default=500, gt=200, lt=1000)
+
+
+class Command(BaseModel):
+    action: str
+    settings: Settings | None = None
+    index: int = Field(default=0, ge=0)
+    value: str = ""
+    flag: bool = False
+    revision: int | None = None
+
+
+def begin(name, lang, smart, reset=False):
+    root = ws.folder(name)
+    directory = ws.folder(name, lang)
+    meta = ws.load(root / "run.json")
+    cues = parse((root / meta["source"]).read_bytes())
+    rows = [dict(number=i, **c) for i, c in enumerate(cues, 1) if c[lang]]
+    if not rows:
+        raise HTTPException(400, "该文件没有所选语言的字幕")
+    t = meta["tracks"].setdefault(
+        lang, dict(settings=Settings(voice=ws.defaults()[lang]).model_dump())
+    )
+    old = ws.load(directory / "groups.json")
+    if old:
+        ws.save(
+            directory / "previous.json",
+            dict(rows=ws.load(directory / "rows.json"), groups=old),
+        )
+    (directory / "grouping.json").unlink(missing_ok=True)
+    t.update(
+        smart=smart,
+        end=max(c["end"] for c in cues),
+        total=len(rows),
+        done=0,
+        grouped=False,
+        status="interrupted",
+        operation="group",
+        options=dict(reset=reset),
+        notice="",
+        pending=None,
+        revision=t.get("revision", 0) + 1,
+    )
+    ws.save(directory / "rows.json", rows)
+    ws.save(root / "run.json", meta)
+    jobs.enqueue(name, lang, "group", reset=reset)
+
+
+@app.post("/api/import")
+def upload(
+    file: UploadFile,
+    lang: Literal["zh", "en"],
+    course: str = "",
+    smart: bool = True,
+    conflict: Literal["ask", "update", "new"] = "ask",
+):
+    suffix = Path(file.filename).suffix.lower()
+    if suffix not in (".srt", ".vtt"):
+        raise HTTPException(400, "仅支持 SRT、VTT")
     raw = file.file.read(8 * 1024**2 + 1)
     if len(raw) > 8 * 1024**2:
-        raise HTTPException(400, "单个字幕文件最大 8 MB")
+        raise HTTPException(400, "字幕文件超过 8 MB")
     try:
-        return dict(name=file.filename, cues=parse(raw))
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
+        cues = parse(raw)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not any(c[lang] for c in cues):
+        raise HTTPException(400, "没有所选语言的字幕")
+    with jobs.lock:
+        base = ws.task_name(file.filename, course)
+        name = base
+        root = ws.folder(name, exists=False)
+        meta = ws.load(root / "run.json")
+        if meta and (root / meta["source"]).read_bytes() == raw:
+            if lang not in meta["tracks"]:
+                begin(name, lang, smart)
+            return dict(name=name, existing=True)
+        if meta and conflict == "ask":
+            return dict(conflict=True, name=name)
+        if conflict == "new" or not meta:
+            n = 2
+            while root.exists() or ws.output(name).exists():
+                name = f"{base}_{n:02}"
+                root = ws.folder(name, exists=False)
+                n += 1
+            meta = dict(tracks={})
+        jobs.idle(name)
+        oldsource = meta.get("source")
+        meta.update(source="source" + suffix, filename=file.filename, version="1.0.0")
+        ws.save(root / meta["source"], raw)
+        ws.save(root / "run.json", meta)
+        if oldsource and oldsource != meta["source"]:
+            (root / oldsource).unlink(missing_ok=True)
+        for other, info in list(meta["tracks"].items()):
+            if other != lang:
+                if any(c[other] for c in cues):
+                    begin(name, other, info["smart"])
+                else:
+                    jobs.update(
+                        name,
+                        other,
+                        status="error",
+                        grouped=False,
+                        error="新文件不含该语言",
+                        operation="missing",
+                    )
+        begin(name, lang, smart)
+        return dict(name=name)
 
 
-class Cue(BaseModel):
-    number: int = Field(gt=0)
-    start: int = Field(ge=0)
-    end: int = Field(le=86400000)
-    text: str = Field(min_length=1, max_length=4000)
-    voice: str
-    revision: str = ""
-
-    @model_validator(mode="after")
-    def valid(self):
-        if self.end <= self.start or not self.text.strip():
-            raise ValueError("字幕时间或文本无效")
-        return self
+@app.post("/api/language/{name}/{lang}")
+def language(name: str, lang: Literal["zh", "en"], smart: bool = True):
+    with jobs.lock:
+        if lang not in ws.load(ws.folder(name) / "run.json")["tracks"]:
+            begin(name, lang, smart)
+    return {}
 
 
-class Track(BaseModel):
-    name: str
-    cues: list[Cue] = Field(min_length=1)
-    end: int = Field(gt=0, le=86400000)
+@app.get("/api/tasks")
+def listing():
+    with jobs.lock:
+        return dict(
+            tasks=[
+                dict(name=name, lang=lang, **t)
+                for name, data in ws.tasks()
+                for lang, t in data["tracks"].items()
+            ],
+            queue=jobs.waiting,
+            active=jobs.active,
+        )
 
 
-class Batch(BaseModel):
-    tracks: list[Track] = Field(min_length=1)
-    lang: Literal["zh", "en"]
-    mode: Literal["natural", "strict", "free"]
-    limit: float = Field(ge=1, le=2)
+def track(name, lang):
+    d = ws.folder(name, lang)
+    if lang not in ws.load(d.parent / "run.json")["tracks"]:
+        raise HTTPException(404, "该语言尚未导入")
+    return d, jobs.state(name, lang)
 
 
-def write_json(path, obj):
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-    temp.replace(path)
+@app.get("/api/task/{name}/{lang}")
+def detail(name: str, lang: str):
+    with jobs.lock:
+        d, t = track(name, lang)
+        groups = ws.load(d / "groups.json", []) if t["grouped"] else []
+        report = ws.load(d / "alignment.json", []) if not t.get("dirty", True) else []
+        files = {k: {p.stem for p in (d / k).glob("*.wav")} for k in ws.KINDS}
+        for i, g in enumerate(groups):
+            g["files"] = [k for k in files if g.get("key") in files[k]]
+            if i < len(report):
+                g["timing"] = report[i]
+        return dict(rows=ws.load(d / "rows.json"), groups=groups, **t)
 
 
-def directory(job):
-    if not re.fullmatch("[a-f0-9]{32}", job) or not (DATA / job / "status.json").is_file():
-        raise HTTPException(404, "找不到任务")
-    return DATA / job
+def invalidate(d, g):
+    if g.get("key"):
+        ws.audio(d, "previews", g["key"]).unlink(missing_ok=True)
+    for k in ("key", "choice", "manual", "preview"):
+        g.pop(k, None)
 
 
-def run(folder, batch, state, cancel):
-    status = folder / "status.json"
-    synth = None
-    available = voices()
-    try:
-        state["state"] = "running"
-        CACHE.mkdir(parents=True, exist_ok=True)
-        for track, result in zip(batch.tracks, state["files"]):
-            try:
-                items = []
-                result["state"] = "running"
-                for cue in track.cues:
-                    if cancel.is_set():
-                        raise InterruptedError
-                    result["current"] = cue.number
-                    write_json(status, state)
-                    voice = available[cue.voice]
-                    key = cache_key(cue.text, batch.lang, voice, cue.revision)
-                    clip = CACHE / (key + ".wav")
-                    if not clip.exists():
-                        if synth is None:
-                            synth = Synthesizer()
-                        synth.render(cue.text, batch.lang, voice, clip)
-                    items.append((cue, clip))
-                    result["done"] += 1
-                result["warnings"] = assemble(items, folder / result["output"], track.end,
-                                               batch.limit, batch.mode, cancel.is_set)
-                result["state"] = "done"
-            except InterruptedError:
-                result["state"] = "stopped"
-                break
-            except Exception as exc:
-                result.update(state="error", error=str(exc)[:400] or type(exc).__name__)
-                if synth is not None:
-                    synth.client.close()
-                synth = None
-            write_json(status, state)
-        completed = [r for r in state["files"] if r["state"] == "done"]
-        if completed:
-            with zipfile.ZipFile(folder / "batch.zip", "w") as archive:
-                for result in completed:
-                    archive.write(folder / result["output"], result["output"])
-            state["zip"] = True
-        state["state"] = "stopped" if cancel.is_set() else "done"
-        if not cancel.is_set() and len(completed) < len(batch.tracks):
-            state["state"] = "error"
-    except Exception as exc:
-        state.update(state="error", error=str(exc)[:400])
-    finally:
-        write_json(status, state)
-        with lock:
-            events.pop(folder.name, None)
-        if synth is not None:
-            synth.client.close()
+def edit(d, groups, c):
+    i = c.index
+    g = groups[i]
+    rows = {r["number"]: r for r in ws.load(d / "rows.json")}
+    if c.action == "edit":
+        if not c.value.strip() or len(c.value) > 10000:
+            raise HTTPException(400, "文本为空或过长")
+        if c.value.strip() != g["text"]:
+            invalidate(d, g)
+            g["text"] = c.value.strip()
+    elif c.action == "voice":
+        if c.value and c.value not in voices():
+            raise HTTPException(400, "音色无效")
+        invalidate(d, g)
+        g["voice"] = c.value
+    elif c.action == "merge":
+        if i + 1 >= len(groups):
+            raise HTTPException(400, "已是最后一组")
+        other = groups[i + 1]
+        if len(g["ids"]) + len(other["ids"]) > 10 or g["voice"] != other["voice"]:
+            raise HTTPException(400, "合并不能超过 10 条或跨越不同音色")
+        invalidate(d, g)
+        invalidate(d, other)
+        g.update(
+            ids=g["ids"] + other["ids"],
+            end=max(g["end"], other["end"]),
+            text=grouping.join_text([g["text"], other["text"]], d.name),
+        )
+        groups.pop(i + 1)
+    elif c.action == "split":
+        ids = g["ids"]
+        if not c.value.isdecimal() or int(c.value) not in ids[:-1]:
+            raise HTTPException(400, "请选择组内的原字幕边界")
+        cut = ids.index(int(c.value)) + 1
+        invalidate(d, g)
+        groups[i : i + 1] = [
+            dict(
+                grouping.make_group([rows[j] for j in part], d.name, g["voice"]),
+                uid=uuid.uuid4().hex,
+            )
+            for part in (ids[:cut], ids[cut:])
+        ]
+    elif c.action == "select":
+        if c.value not in ws.KINDS or not g.get("key"):
+            raise HTTPException(400, "无效的候选")
+        p = ws.audio(d, c.value, g["key"])
+        if not engine.valid(p):
+            raise HTTPException(400, "音频缺失或损坏")
+        selected = c.value
+        if selected == "previews":
+            selected = "clips"
+            ws.save(ws.audio(d, "clips", g["key"]), p.read_bytes())
+        g.update(choice=selected, manual=True)
+    else:
+        raise HTTPException(400, "未知操作")
+    ws.save_groups(d, groups)
 
 
-@app.post("/api/jobs")
-def submit(batch: Batch):
-    available = voices()
-    for track in batch.tracks:
-        if any(c.voice not in available for c in track.cues):
-            raise HTTPException(400, "音色已失效，请重新选择")
-        if any(a.start > b.start for a, b in zip(track.cues, track.cues[1:])):
-            raise HTTPException(400, "字幕时间顺序错误")
-    job = uuid.uuid4().hex
-    folder = DATA / job
-    folder.mkdir(parents=True)
-    results = [dict(name=t.name, output=f"{i:02d}-{safe_stem(t.name)}.{batch.lang}.wav",
-                    total=len(t.cues), done=0, state="queued", warnings=[])
-               for i, t in enumerate(batch.tracks, 1)]
-    state = dict(id=job, state="queued", files=results, zip=False, lang=batch.lang)
-    write_json(folder / "batch.json", batch.model_dump())
-    write_json(folder / "status.json", state)
-    with lock:
-        events[job] = threading.Event()
-        worker.submit(run, folder, batch, state, events[job])
-    return {"id": job}
+@app.post("/api/task/{name}/{lang}")
+def action(name: str, lang: str, c: Command):
+    with jobs.lock:
+        d, t = track(name, lang)
+        op = c.action
+        if op in ("pause", "cancel", "up", "down", "resume"):
+            if t["operation"] == "missing":
+                raise HTTPException(400, "请重新上传字幕")
+            jobs.control(name, lang, op)
+            return {}
+        jobs.idle(name, lang)
+        if c.revision is not None and t["revision"] != c.revision:
+            raise HTTPException(409, "任务已更新，请刷新后重试")
+        if op == "group":
+            begin(name, lang, c.flag, True)
+            return {}
+        if not t["grouped"]:
+            raise HTTPException(400, "请先完成分组")
+        groups = ws.load(d / "groups.json")
+        if c.index >= len(groups):
+            raise HTTPException(400, "句组不存在")
+        changes = dict(revision=t["revision"] + 1)
+        if c.settings:
+            if c.settings.voice not in voices():
+                raise HTTPException(400, "音色无效")
+            settings = c.settings.model_dump()
+            old = t["settings"]
+            if old["voice"] != settings["voice"]:
+                for g in groups:
+                    if not g["voice"]:
+                        invalidate(d, g)
+                ws.save_groups(d, groups)
+            if any(old[k] != v for k, v in settings.items() if k != "threshold"):
+                changes.update(dirty=True)
+            elif old["threshold"] != settings["threshold"] and not t.get("dirty", True):
+                report = ws.load(d / "alignment.json")
+                for r in report:
+                    r["level"] = (
+                        engine.severity(r["offset"], settings["threshold"])
+                        if settings["mode"] == "natural"
+                        else 0
+                    )
+                ws.save(d / "alignment.json", report)
+            changes.update(settings=settings)
+        if op not in ("render", "preview", "regenerate", "settings"):
+            edit(d, groups, c)
+            changes.update(dirty=True, status="ready", pending=None, error="",done=len(groups),total=len(groups))
+        jobs.update(name, lang, **changes)
+        if op in ("render", "preview", "regenerate"):
+            indices = (
+                []
+                if op == "render"
+                else (
+                    list(range(min(3, len(groups))))
+                    if op == "preview" and c.flag
+                    else [c.index]
+                )
+            )
+            jobs.enqueue(
+                name, lang, op, indices=indices, version=op == "render" and c.flag
+            )
+        return {}
 
 
-@app.post("/api/jobs/{job}/resume")
-def resume(job: str):
-    if status(job)["state"] not in ("stopped", "error"):
-        raise HTTPException(400, "此任务无需继续")
-    return submit(Batch.model_validate_json((directory(job) / "batch.json").read_bytes()))
+@app.get("/api/file/{name}/{lang}/{kind}")
+def download(name: str, lang: str, kind: str, index: int = 0):
+    d, t = track(name, lang)
+    if kind == "output" and t.get("output"):
+        p = ws.inside(ws.output(name), ws.output(name) / ws.check_name(t["output"]))
+    elif kind in ("groups", "aligned"):
+        if not t["grouped"] or (kind == "aligned" and t.get("dirty", True)):
+            raise HTTPException(409, "请先重新生成")
+        p = d / (kind + ".srt")
+    elif kind in ws.KINDS:
+        groups = ws.load(d / "groups.json", [])
+        if not 0 <= index < len(groups) or not groups[index].get("key"):
+            raise HTTPException(404, "尚未生成")
+        p = ws.audio(d, kind, groups[index]["key"])
+    else:
+        raise HTTPException(404)
+    if not p.is_file():
+        raise HTTPException(404, "文件不存在")
+    return FileResponse(p, filename=p.name)
 
 
-@app.get("/api/jobs/{job}")
-def status(job: str):
-    state = json.loads((directory(job) / "status.json").read_text(encoding="utf-8"))
-    with lock:
-        if job not in events and state["state"] in ("queued", "running"):
-            state["state"] = "stopped"
-    return state
+@app.post("/api/manage")
+def manage(name: str, kind: str, confirm: bool = False):
+    with jobs.lock:
+        if kind in ("root", "runs", "outputs"):
+            p = (
+                ws.DATA
+                if kind == "root"
+                else ws.folder(name)
+                if kind == "runs"
+                else ws.output(name)
+            )
+            if not p.is_dir():
+                raise HTTPException(404, "目录尚未生成")
+            os.startfile(str(p))
+            return {}
+        jobs.idle(name)
+        return dict(size=ws.cleanup(name, kind, confirm))
 
 
-@app.post("/api/jobs/{job}/stop")
-def stop(job: str):
-    with lock:
-        if job in events:
-            events[job].set()
-    return {"ok": True}
+@app.post("/api/voice")
+def change_voice(name: str, lang: str = "", label: str = ""):
+    with jobs.lock:
+        if name not in voices():
+            raise HTTPException(404)
+        defaults = ws.defaults()
+        if lang in ws.LANGS:
+            defaults[lang] = name
+        else:
+            if jobs.active or jobs.waiting:
+                raise HTTPException(409, "队列空闲后可重命名")
+            src = voices()[name]
+            if src.parent != CUSTOM:
+                raise HTTPException(400, "只可重命名自定义音色")
+            new = ws.check_name(label.strip()) + ".wav"
+            if new in voices():
+                raise HTTPException(409, "已有同名音色")
+            src.rename(CUSTOM / new)
+            for task, data in ws.tasks():
+                for language, t in data["tracks"].items():
+                    if t["settings"]["voice"] == name:
+                        t["settings"]["voice"] = new
+                    d = ws.folder(task, language)
+                    for file in ("groups.json", "previous.json", "grouping.json"):
+                        obj = ws.load(d / file)
+                        if obj:
+                            for g in obj["groups"] if isinstance(obj, dict) else obj:
+                                if g["voice"] == name:
+                                    g["voice"] = new
+                            ws.save(d / file, obj)
+                ws.save(ws.folder(task) / "run.json", data)
+            defaults = {k: new if v == name else v for k, v in defaults.items()}
+        ws.save(CUSTOM / "defaults.json", defaults)
+        return {}
 
 
-@app.get("/api/jobs/{job}/download/{index}")
-def download(job: str, index: int):
-    state = status(job)
-    if index == -1 and state["zip"]:
-        return FileResponse(directory(job) / "batch.zip", filename=f"配音-{job[:8]}.zip")
-    if 0 <= index < len(state["files"]):
-        result = state["files"][index]
-        if result["state"] == "done":
-            return FileResponse(directory(job) / result["output"], filename=result["output"])
-    raise HTTPException(404, "音频尚未生成")
+@app.on_event("startup")
+def startup():
+    jobs.recover()
 
 
 app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
+
 
 def workbench_ready(port):
     deadline = time.monotonic() + 8
@@ -273,8 +493,11 @@ def workbench_ready(port):
             connection.request("GET", "/")
             response = connection.getresponse()
             page = response.read(8192).decode("utf-8", errors="replace")
-            return (response.status == 200 and "<title>声轨 · 字幕配音</title>" in page
-                    and 'id="generate"' in page)
+            return (
+                response.status == 200
+                and "<title>声轨 · 字幕配音</title>" in page
+                and 'data-version="1.0.0"' in page
+            )
         except (OSError, http.client.HTTPException):
             time.sleep(0.15)
         finally:
@@ -284,6 +507,7 @@ def workbench_ready(port):
 
 def launch(port, open_browser):
     import uvicorn
+
     os.environ["NO_PROXY"] = "localhost,127.0.0.1"
     url = f"http://127.0.0.1:{port}/"
     # Keep the socket reserved through Uvicorn startup, even for simultaneous clicks.
@@ -294,7 +518,9 @@ def launch(port, open_browser):
             if exc.errno not in (errno.EADDRINUSE, errno.EACCES, 10048, 10013):
                 raise
             if not workbench_ready(port):
-                print(f"端口 {port} 已被占用或不可用，无法确认是字幕配音工作台。请检查端口或设置 DUBBING_PORT。")
+                print(
+                    f"端口 {port} 已被占用或不可用，无法确认是字幕配音工作台。请检查端口或设置 DUBBING_PORT。"
+                )
                 return 1
             print(f"字幕配音工作台已运行，复用 {url}")
             if open_browser:
@@ -311,9 +537,14 @@ def launch(port, open_browser):
 
 def open_page(url):
     import webbrowser
+
     if not webbrowser.open(url):
         print(f"请在浏览器中打开 {url}")
 
 
 if __name__ == "__main__":
-    sys.exit(launch(int(os.environ.get("DUBBING_PORT", "7861")), "--open-browser" in sys.argv))
+    sys.exit(
+        launch(
+            int(os.environ.get("DUBBING_PORT", "7861")), "--open-browser" in sys.argv
+        )
+    )

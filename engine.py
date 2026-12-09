@@ -1,3 +1,4 @@
+import struct
 import hashlib
 import os
 from pathlib import Path
@@ -85,7 +86,7 @@ def valid(path):
                 return False
             pcm = f.readframes(n)
             return len(pcm) == n * 2 and np.any(np.frombuffer(pcm, dtype="<i2"))
-    except (wave.Error, EOFError, OSError, ValueError):
+    except (wave.Error, EOFError, OSError, ValueError,struct.error):
         return False
 
 
